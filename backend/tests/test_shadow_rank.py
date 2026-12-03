@@ -266,3 +266,36 @@ def test_an_update_already_running_starts_nothing():
     trigger = _load_trigger()
 
     assert trigger.shadow_rank({"Records": [_record()]}, None) == "Shadow ranker already running"
+
+
+# --- failure alert --------------------------------------------------------
+
+def _load_alert(sent):
+    telegram = _stub_module("lib.telegram",
+                            send_message=lambda chat_id, text: sent.append((chat_id, text)))
+    return _load("shadow_alert_module", "ShadowRank/alert.py", {
+        "lib": _stub_module("lib", telegram=telegram),
+        "lib.telegram": telegram,
+    })
+
+
+def test_a_failed_update_posts_the_lambda_error_to_the_channel(monkeypatch):
+    sent = []
+    alert = _load_alert(sent)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "@channel")
+    cause = json.dumps({"errorType": "UnusableRanking",
+                        "errorMessage": "pass0 failed: stop_reason=refusal <empty>"})
+
+    alert.post_failure({"Error": "UnusableRanking", "Cause": cause}, "update-1a2b3c4d")
+
+    assert sent == [("@channel", "<b>Shadow ranker update failed</b>\n"
+                                 "UnusableRanking: pass0 failed: stop_reason=refusal &lt;empty&gt;\n"
+                                 "Execution update-1a2b3c4d")]
+
+
+def test_a_plain_text_cause_is_posted_as_is():
+    alert = _load_alert([])
+
+    message = alert.failure_message({"Error": "States.Runtime", "Cause": "bad path $.batch"}, "")
+
+    assert message.splitlines()[1:] == ["States.Runtime: bad path $.batch"]

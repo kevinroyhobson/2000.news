@@ -46,7 +46,7 @@ from lib import pipeline_lock
 from lib.anthropic_batches import check_batch_state, resolve_batch, submit_batch
 from lib.judging import JUDGING_CRITERIA, load_exemplars_appendix
 from lib.ssm_secrets import get_secret
-from ShadowRank import ranking
+from ShadowRank import alert, ranking
 
 _headlines_table = boto3.resource("dynamodb").Table("SubvertedHeadlines")
 _sfn = boto3.client("stepfunctions")
@@ -97,7 +97,7 @@ def handler(event, context):
         if action == "finalize":
             return finalize(state)
         if action == "abort":
-            return abort(state)
+            return abort(state, event.get("execution", ""))
         raise ValueError(f"Unknown action: {action}")
     finally:
         langfuse.flush()
@@ -170,13 +170,14 @@ def finalize(state: dict) -> dict:
     return {**state, "rerun": True}
 
 
-def abort(state: dict) -> dict:
+def abort(state: dict, execution: str) -> dict:
     """Catch-path cleanup: release the lock so the next stream event can
-    start a fresh run immediately."""
+    start a fresh run immediately, then post the failure to the channel."""
     lock_token = state.get("lock_token")
     if lock_token:
         pipeline_lock.release(pipeline_lock.SHADOW_RANK, lock_token)
         print(f"Released shadow rank lock after pipeline failure: {state.get('error', {})}")
+    alert.post_failure(state.get("error") or {}, execution)
     return state
 
 

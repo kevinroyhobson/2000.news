@@ -1,5 +1,5 @@
 {
-  "Comment": "Shadow ranker: load the running set and new headlines -> one Anthropic Message Batch holding every judge pass -> merge the passes and write ShadowRank. The poll loop gives the batch ~3h (90 polls x 120s) before marking it timed_out; process then cancels it and reads what finished. Nothing re-runs at full price: a pass without a usable ranking fails the run without a retry, and its new headlines wait for the next update. Every task Catch routes through ReleaseLockOnError, which frees the shadow rank lock.",
+  "Comment": "Shadow ranker: load the running set and new headlines -> one Anthropic Message Batch holding every judge pass -> merge the passes and write ShadowRank. The poll loop gives the batch ~3h (90 polls x 120s) before marking it timed_out; process then cancels it and reads what finished. Nothing re-runs at full price: a pass without a usable ranking fails the run without a retry, and its new headlines wait for the next update. Every task Catch routes through ReleaseLockOnError, which frees the shadow rank lock and posts the failure to the Telegram channel.",
   "StartAt": "Load",
   "States": {
     "Load": {
@@ -269,7 +269,8 @@
         "FunctionName": "${ShadowRankPipelineFunctionArn}",
         "Payload": {
           "action": "abort",
-          "state.$": "$"
+          "state.$": "$",
+          "execution.$": "$$.Execution.Name"
         }
       },
       "Retry": [
