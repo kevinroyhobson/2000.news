@@ -1,18 +1,13 @@
 """
-Advisory lock that serializes tournament pipeline executions.
+Advisory locks that serialize pipeline executions, one lock per pipeline.
 
-A single global lock rather than one per day: every run's cross-day pass
-clears and rewrites CrossDayRank across a 3-day window, so concurrent runs —
-even for different days — would interleave destructively on the days their
-windows share.
-
-Stored as a META item in SubvertedHeadlines (YearMonthDay='META' keeps it out
-of day queries, alongside the outstanding_exemplars item). acquire() returns
-an owner token, and refresh/release only act while that token still owns the
-lock, so a run that outlives its expiry cannot disturb the lock of the run
-that took over. The state machine releases the lock on success and on its
-error path; the expiry lets a new run take over after a crash that skipped
-both.
+Each lock is a META item in SubvertedHeadlines (YearMonthDay='META' keeps it
+out of day queries, alongside the outstanding_exemplars item). acquire()
+returns an owner token, and refresh/release only act while that token still
+owns the lock, so a run that outlives its expiry cannot disturb the lock of
+the run that took over. The state machines release their lock on success and
+on their error path; the expiry lets a new run take over after a crash that
+skipped both.
 """
 
 import time
@@ -23,18 +18,30 @@ from botocore.exceptions import ClientError
 
 _headlines_table = boto3.resource("dynamodb").Table("SubvertedHeadlines")
 
-_LOCK_KEY = {"YearMonthDay": "META", "HeadlineId": "tournament_lock"}
+# One global tournament lock rather than one per day: every run's cross-day
+# pass clears and rewrites CrossDayRank across a 3-day window, so concurrent
+# runs, even for different days, would interleave destructively on the days
+# their windows share.
+TOURNAMENT = "tournament_lock"
+# The shadow ranker rewrites one running set of ShadowRanks, so two runs at
+# once would each overwrite the other's keepers.
+SHADOW_RANK = "shadow_rank_lock"
+
 LOCK_TTL_SECONDS = 12 * 3600
 
 
-def acquire():
+def _key(name: str) -> dict:
+    return {"YearMonthDay": "META", "HeadlineId": name}
+
+
+def acquire(name: str):
     """Take the lock. Returns an owner token, or None while another run
     holds an unexpired lock."""
     token = uuid.uuid4().hex
     now = int(time.time())
     try:
         _headlines_table.put_item(
-            Item={**_LOCK_KEY, "OwnerToken": token,
+            Item={**_key(name), "OwnerToken": token,
                   "ExpiresAt": now + LOCK_TTL_SECONDS},
             ConditionExpression="attribute_not_exists(HeadlineId) OR ExpiresAt < :now",
             ExpressionAttributeValues={":now": now},
@@ -46,11 +53,11 @@ def acquire():
         raise
 
 
-def refresh(token: str):
+def refresh(name: str, token: str):
     """Extend the lock's expiry. A no-op unless token still owns the lock."""
     try:
         _headlines_table.update_item(
-            Key=_LOCK_KEY,
+            Key=_key(name),
             UpdateExpression="SET ExpiresAt = :expires",
             ConditionExpression="OwnerToken = :token",
             ExpressionAttributeValues={
@@ -63,11 +70,11 @@ def refresh(token: str):
             raise
 
 
-def release(token: str):
+def release(name: str, token: str):
     """Release the lock. A no-op unless token still owns the lock."""
     try:
         _headlines_table.delete_item(
-            Key=_LOCK_KEY,
+            Key=_key(name),
             ConditionExpression="OwnerToken = :token",
             ExpressionAttributeValues={":token": token},
         )

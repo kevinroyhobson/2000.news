@@ -18,6 +18,8 @@ Curation & evaluation:
   curate-rebuild      Rescan and rewrite the materialized exemplar cache
   grade               Paired A/B comparison grading
   analyze             Print agreement stats for grades.jsonl
+  shadow              Blind A/B the shadow ranker's top 24 against the tournament's
+                      (--lists | --tally)
   cache-test          Verify Opus prompt caching against the live system prompt
 
 Instagram:
@@ -54,6 +56,7 @@ case "$cmd" in
     curate-rebuild) run_python Scratch/curate_headlines.py --rebuild-cache "$@" ;;
     grade)          run_python Scratch/grade_headlines.py "$@" ;;
     analyze)        run_python Scratch/analyze_grades.py "$@" ;;
+    shadow)         run_python Scratch/grade_shadow.py "$@" ;;
     cache-test)     run_python Scratch/test_cache_hit.py "$@" ;;
     insta)          run_python Scratch/instagram_render.py post "$@" ;;
     insta-why)      run_python Scratch/instagram_render.py why "$@" ;;

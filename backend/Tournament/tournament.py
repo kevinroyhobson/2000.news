@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 import boto3
 
-from lib import tournament_lock
+from lib import pipeline_lock
 
 _sfn = boto3.client("stepfunctions")
 
@@ -36,7 +36,7 @@ def tournament(event, context):
     day = (event or {}).get("date") or \
         datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d")
 
-    lock_token = tournament_lock.acquire()
+    lock_token = pipeline_lock.acquire(pipeline_lock.TOURNAMENT)
     if lock_token is None:
         print("Tournament already running — the in-flight execution re-checks "
               "for unprocessed headlines before finishing.")
@@ -50,7 +50,7 @@ def tournament(event, context):
                               "lock_token": lock_token}),
         )
     except Exception:
-        tournament_lock.release(lock_token)
+        pipeline_lock.release(pipeline_lock.TOURNAMENT, lock_token)
         raise
 
     print(f"Started {execution['executionArn']} for {day}")

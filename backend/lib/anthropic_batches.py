@@ -9,8 +9,8 @@ Functions. The pattern is always:
     2. The state machine polls check_batch_state() until the batch has ended,
        or gives up after MAX_POLLS and marks the stage timed_out
     3. The next pipeline Lambda calls resolve_batch(), which returns results
-       keyed by custom_id and falls back to synchronous messages.create()
-       calls for anything the batch didn't successfully complete — individual
+       keyed by custom_id and falls back to synchronous streamed calls for
+       anything the batch didn't successfully complete — individual
        errored requests, or the whole batch on timeout
 
 Because of step 3, callers must be able to rebuild the request list they
@@ -74,7 +74,23 @@ def extract_text(message) -> str:
     for block in message.content:
         if getattr(block, "type", None) == "text":
             return block.text
-    raise RuntimeError(f"No text block in response (stop_reason={message.stop_reason})")
+    raise RuntimeError(_missing_answer(message))
+
+
+def _missing_answer(message) -> str:
+    if message.stop_reason == "refusal":
+        category = message.stop_details.category if message.stop_details else None
+        return f"refusal ({category or 'no category'})"
+    return f"no text block (stop_reason={message.stop_reason})"
+
+
+def _unanswered(result, batch) -> str:
+    if result.type == "errored":
+        error = result.error.error
+        return f"batch result errored ({error.type}: {error.message})"
+    if result.type == "canceled" and batch.get("timed_out"):
+        return "batch timed out"
+    return f"batch result {result.type}"
 
 
 def _usage_dict(usage) -> dict:
@@ -86,7 +102,7 @@ def _usage_dict(usage) -> dict:
     return d
 
 
-def resolve_batch(client, batch, requests, sync_max_workers=8) -> dict:
+def resolve_batch(client, batch, requests, sync_max_workers=8, sync_fallback=True) -> dict:
     """
     Collect a result for every request of a submitted batch.
 
@@ -95,17 +111,25 @@ def resolve_batch(client, batch, requests, sync_max_workers=8) -> dict:
 
     Returns {custom_id: {"text": str, "usage": dict, "via": "batch"|"sync"}}.
     Results stream back in arbitrary order, so everything is keyed by
-    custom_id. Requests whose batch result is missing, errored, canceled, or
-    expired are retried synchronously at standard pricing; if the sync call
-    also fails, the entry is {"error": str} and the caller decides how to
-    degrade.
+    custom_id. Requests whose batch result is missing, errored, canceled,
+    expired or without a text answer are retried synchronously at standard
+    pricing; if the sync call also fails, the entry is {"error": str} and the
+    caller decides how to degrade.
+
+    With sync_fallback=False nothing runs at standard pricing, for callers
+    that would rather fail than pay full price for an answer likely to come
+    back the same. A request without a usable batch answer maps straight to
+    {"error": reason, "answered": bool}, where answered means the model
+    replied but without a text answer (a refusal, say), and an error reading
+    the results propagates so a retry can read them again.
     """
     batch_id = batch["batch_id"]
     if batch.get("timed_out"):
-        print(f"[batches] {batch_id} timed out — canceling, then sync fallback")
+        print(f"[batches] {batch_id} timed out — canceling to read what finished")
         _cancel_and_drain(client, batch_id)
 
     resolved = {}
+    failures = {}
     try:
         for result in client.messages.batches.results(batch_id):
             if result.result.type == "succeeded":
@@ -117,23 +141,42 @@ def resolve_batch(client, batch, requests, sync_max_workers=8) -> dict:
                         "via": "batch",
                     }
                 except RuntimeError as e:
-                    print(f"[batches] {result.custom_id}: {e}")
+                    failures[result.custom_id] = {"error": str(e), "answered": True}
             else:
-                print(f"[batches] {result.custom_id}: {result.result.type}")
+                if result.result.type == "errored":
+                    print(f"[batches] {result.custom_id} errored: {result.result.error}")
+                failures[result.custom_id] = {"error": _unanswered(result.result, batch),
+                                              "answered": False}
     except Exception as e:
-        # Results unreadable (e.g. cancel never settled) — sync everything.
         print(f"[batches] Could not read results for {batch_id}: {e}")
+        if not sync_fallback:
+            raise
+        # Results unreadable (e.g. cancel never settled): every request is a straggler.
+    for custom_id, failure in failures.items():
+        print(f"[batches] {custom_id}: {failure['error']}")
 
     stragglers = [r for r in requests if r["custom_id"] not in resolved]
-    if stragglers:
+    if stragglers and sync_fallback:
         print(f"[batches] Sync fallback for {len(stragglers)}/{len(requests)} requests")
         resolved.update(run_synchronously(client, stragglers, max_workers=sync_max_workers))
+    for r in stragglers:
+        resolved.setdefault(r["custom_id"], failures.get(r["custom_id"],
+                                                         {"error": "no batch result", "answered": False}))
 
     return resolved
 
 
+def _stream_to_completion(client, params):
+    with client.messages.stream(**params) as stream:
+        return stream.get_final_message()
+
+
 def run_synchronously(client, requests, max_workers=8) -> dict:
-    """Run requests as parallel messages.create calls at standard pricing.
+    """Run requests as parallel calls at standard pricing.
+
+    Each call streams because the SDK refuses non-streaming requests whose
+    max_tokens leaves room for a long generation, which judges that think at
+    length need.
 
     Returns the same {custom_id: {"text", "usage", "via": "sync"}} shape as
     resolve_batch; a failed request maps to {"error": str}.
@@ -141,7 +184,7 @@ def run_synchronously(client, requests, max_workers=8) -> dict:
     resolved = {}
     with ThreadPoolExecutor(max_workers=min(max_workers, len(requests))) as pool:
         futures = {
-            pool.submit(client.messages.create, **r["params"]): r["custom_id"]
+            pool.submit(_stream_to_completion, client, r["params"]): r["custom_id"]
             for r in requests
         }
         for future in as_completed(futures):

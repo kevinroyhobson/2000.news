@@ -37,6 +37,7 @@ import anthropic
 from langfuse import get_client, observe
 
 from lib.anthropic_batches import check_batch_state, resolve_batch, submit_batch
+from lib.judging import EXEMPLAR_CACHE_KEY
 from lib.llm_json import parse_json_response
 from lib.ssm_secrets import get_secret
 
@@ -79,8 +80,11 @@ def get_anthropic_client():
     return _anthropic_client
 
 
+ANGLES_PER_STORY = 7
+HEADLINES_PER_ANGLE = 2
+
 # Static system prompt for brainstorm stage, cached via cache_control.
-BRAINSTORM_SYSTEM_PROMPT = """You are a veteran comedy writer brainstorming angles for a satirical newspaper (The Onion meets SimCity 2000). The house voice leans dark — gallows humor, deadpan grimness, and uncomfortable truths land harder than safe punchlines; don't soften the punch to be polite. Given a real headline, find every comedic angle — puns, wordplay, absurdist reframings, dark satire — for a headline writer to develop. Quantity AND quality: each angle needs a real comedic mechanism, not a vague gesture at humor.
+BRAINSTORM_SYSTEM_PROMPT = f"""You are a veteran comedy writer brainstorming angles for a satirical newspaper (The Onion meets SimCity 2000). The house voice leans dark — gallows humor, deadpan grimness, and uncomfortable truths land harder than safe punchlines; don't soften the punch to be polite. Given a real headline, find every comedic angle — puns, wordplay, absurdist reframings, dark satire — for a headline writer to develop. Quantity AND quality: each angle needs a real comedic mechanism, not a vague gesture at humor.
 
 ANGLE TYPES (aim for variety):
 1. PUN / WORDPLAY — Phonetic puns (must work aloud), double meanings, compound puns. E.g.: "Republicans Can the Jokes Following Death of Rep. Bean" — "can" = stop + preserve in tin.
@@ -102,19 +106,18 @@ QUALITY BAR:
 - Skip obvious first-draft ideas anyone would think of in 5 seconds
 
 RESPONSE FORMAT:
-Return a JSON array with 5 angles, each a DIFFERENT type:
-[{"angle_name": "...", "setup": "...", "keywords": ["...", "..."]}]
+Return a JSON array with {ANGLES_PER_STORY} angles, each a DIFFERENT type:
+[{{"angle_name": "...", "setup": "...", "keywords": ["...", "..."]}}]
 - angle_name: Type and target (e.g., "pun on 'bill'", "absurdist bureaucracy")
 - setup: 1-2 sentences describing the specific comedic premise or mechanism
 - keywords: 2-4 specific words/phrases to build the headline around"""
 
 
 # The curation CLI (Scratch/curate_headlines.py) materializes the editor's
-# "outstanding" picks + rationales into this single item — the same source the
-# Tournament judge reads. Curated examples lead the few-shot section because
+# "outstanding" picks + rationales into the exemplar cache item — the same
+# source the headline judges read. Curated examples lead the few-shot section because
 # they carry the editor's taste directly, where judge-ranked picks only
 # approximate it.
-EXEMPLAR_CACHE_KEY = {'YearMonthDay': 'META', 'HeadlineId': 'outstanding_exemplars'}
 MAX_CURATED_FEW_SHOT = 4
 MAX_RANKED_FEW_SHOT = 2
 
@@ -318,7 +321,7 @@ def angles_from_brainstorm(story: dict, request: dict, result: dict) -> list:
         )
         angles = parse_json_response(result["text"])
 
-    angles = [a for a in angles if isinstance(a, dict)][:5] or [dict(a) for a in FALLBACK_ANGLES]
+    angles = [a for a in angles if isinstance(a, dict)][:ANGLES_PER_STORY] or [dict(a) for a in FALLBACK_ANGLES]
     for a in angles:
         a["brainstorm_model"] = BRAINSTORM_MODEL
         a["generate_model"] = random.choice(STAGE_2_AB_MODELS)
@@ -330,7 +333,7 @@ def build_generate_requests(stories: list, angles_per_story: list) -> list:
     requests = []
     for si, (story, angles) in enumerate(zip(stories, angles_per_story)):
         for ai, angle in enumerate(angles):
-            prompt = f"""Write 3-4 funny headlines based on this angle.
+            prompt = f"""Write {HEADLINES_PER_ANGLE} funny headlines based on this angle.
 
 {_story_block(story, single_label="ORIGINAL HEADLINE")}
 

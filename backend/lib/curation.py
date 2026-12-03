@@ -8,12 +8,12 @@ what pressing `o` at the prompt does.
 
 import datetime
 import os
-import re
 from zoneinfo import ZoneInfo
 
 import anthropic
 from boto3.dynamodb.conditions import Attr
 
+from lib.judging import EXEMPLAR_CACHE_KEY, TOURNAMENT_STATIC_PROMPT, exemplars_appendix
 from lib.ssm_secrets import get_secret
 
 
@@ -25,10 +25,6 @@ GRADES = ('outstanding', 'solid', 'meh', 'bad')
 RATIONALE_MODEL = 'claude-opus-5-5'
 RATIONALE_FALLBACK_MODEL = 'claude-sonnet-5-5'
 
-# A single synthetic item in SubvertedHeadlines holds the materialized top-20
-# "outstanding" exemplars for the Tournament prompt. Keeps Tournament's load
-# path to a single GetItem (no scan, no time window) so curation can be sparse.
-EXEMPLAR_CACHE_KEY = {'YearMonthDay': 'META', 'HeadlineId': 'outstanding_exemplars'}
 # Target total system-prompt tokens after exemplars are appended. Big enough
 # to carry a useful spread of exemplars, small enough that the judge isn't
 # drowning in pattern-match anchors.
@@ -36,10 +32,6 @@ EXEMPLAR_TOKEN_TARGET = int(os.getenv('EXEMPLAR_TOKEN_TARGET', '5000'))
 # Hard upper bound on exemplars cached, regardless of token budget. Floor on
 # overfit risk if the rationales are unusually short.
 EXEMPLAR_HARD_CAP = 50
-# The judge's system prompt lives in the Step Functions task handler.
-TOURNAMENT_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '..', 'Tournament', 'pipeline.py'
-)
 
 RATIONALE_STYLE_EXAMPLES = """Examples of the style:
 - "Hit on" means both flirtation and literally being punched. The advice column framing sells the misdirection — you read it one way, then the other meaning clicks.
@@ -231,26 +223,6 @@ def _update(table, kwargs: dict) -> bool:
     return True
 
 
-def _read_static_system_prompt() -> str:
-    """Pull the TOURNAMENT_SYSTEM_PROMPT base text from the judge's source."""
-    src = open(TOURNAMENT_PATH).read()
-    m = re.search(r'TOURNAMENT_SYSTEM_PROMPT = """(.*?)"""', src, re.DOTALL)
-    if not m:
-        raise RuntimeError(f"Could not locate TOURNAMENT_SYSTEM_PROMPT in {TOURNAMENT_PATH}")
-    return m.group(1)
-
-
-def _build_appendix(headlines: list) -> str:
-    if not headlines:
-        return ''
-    lines = ['', 'ADDITIONAL EXEMPLARS (recent headlines marked outstanding by the editor):', '']
-    for h in headlines:
-        lines.append(f'- "{h.get("Headline", "")}"')
-        if h.get('Rationale'):
-            lines.append(f'  Why it works: {h["Rationale"]}')
-    return '\n'.join(lines)
-
-
 def _count_prompt_tokens(client, system_text: str) -> int:
     """Count tokens for a system prompt as Tournament would send it."""
     r = client.messages.count_tokens(
@@ -289,9 +261,14 @@ def rebuild_exemplar_cache(table) -> int:
 
     # Estimate via Anthropic's count_tokens API: compute base size, then how many
     # exemplars we can add before exceeding target.
-    static_prompt = _read_static_system_prompt()
     client = get_anthropic_client()
-    base_tokens = _count_prompt_tokens(client, static_prompt)
+
+    def prompt_tokens(exemplars: list) -> int:
+        return _count_prompt_tokens(
+            client, TOURNAMENT_STATIC_PROMPT + exemplars_appendix(exemplars)
+        )
+
+    base_tokens = prompt_tokens([])
 
     if base_tokens >= EXEMPLAR_TOKEN_TARGET:
         # Static prompt alone already over budget; cache nothing.
@@ -301,11 +278,7 @@ def rebuild_exemplar_cache(table) -> int:
     else:
         # One measurement with all candidates → derive avg per exemplar, then
         # pick a count and verify.
-        full_appendix = _build_appendix([
-            {'Headline': c.get('Headline', ''), 'Rationale': c.get('Rationale', '')}
-            for c in candidates
-        ])
-        full_tokens = _count_prompt_tokens(client, static_prompt + full_appendix)
+        full_tokens = prompt_tokens(candidates)
         added = max(1, full_tokens - base_tokens)
         avg_per = added / len(candidates)
         budget_for_exemplars = EXEMPLAR_TOKEN_TARGET - base_tokens
@@ -313,26 +286,17 @@ def rebuild_exemplar_cache(table) -> int:
 
         # Verify with one more count_tokens; nudge ±1 if we're off
         chosen = candidates[:target_n]
-        verify_tokens = _count_prompt_tokens(client, static_prompt + _build_appendix([
-            {'Headline': c.get('Headline', ''), 'Rationale': c.get('Rationale', '')}
-            for c in chosen
-        ]))
+        verify_tokens = prompt_tokens(chosen)
         # Trim if over, expand if under and have headroom
         while verify_tokens > EXEMPLAR_TOKEN_TARGET and len(chosen) > 1:
             chosen = chosen[:-1]
-            verify_tokens = _count_prompt_tokens(client, static_prompt + _build_appendix([
-                {'Headline': c.get('Headline', ''), 'Rationale': c.get('Rationale', '')}
-                for c in chosen
-            ]))
+            verify_tokens = prompt_tokens(chosen)
         while (
             len(chosen) < len(candidates)
             and (verify_tokens + avg_per) <= EXEMPLAR_TOKEN_TARGET
         ):
             chosen = candidates[:len(chosen) + 1]
-            verify_tokens = _count_prompt_tokens(client, static_prompt + _build_appendix([
-                {'Headline': c.get('Headline', ''), 'Rationale': c.get('Rationale', '')}
-                for c in chosen
-            ]))
+            verify_tokens = prompt_tokens(chosen)
             if verify_tokens > EXEMPLAR_TOKEN_TARGET:
                 chosen = chosen[:-1]
                 break
@@ -348,9 +312,7 @@ def rebuild_exemplar_cache(table) -> int:
     ]
     final_tokens = base_tokens
     if headlines:
-        final_tokens = _count_prompt_tokens(
-            client, static_prompt + _build_appendix(headlines)
-        )
+        final_tokens = prompt_tokens(headlines)
 
     table.put_item(Item={
         **EXEMPLAR_CACHE_KEY,

@@ -9,12 +9,13 @@ def _install_stubs():
     boto3.client = lambda *args, **kwargs: None
     boto3.resource = lambda *args, **kwargs: types.SimpleNamespace(Table=lambda name: None)
     sys.modules.setdefault("boto3", boto3)
-    lock = types.ModuleType("lib.tournament_lock")
-    lock.acquire = lambda: None
+    lock = types.ModuleType("lib.pipeline_lock")
+    lock.TOURNAMENT = "tournament_lock"
+    lock.acquire = lambda name: None
     lib = types.ModuleType("lib")
-    lib.tournament_lock = lock
+    lib.pipeline_lock = lock
     sys.modules.setdefault("lib", lib)
-    sys.modules.setdefault("lib.tournament_lock", lock)
+    sys.modules.setdefault("lib.pipeline_lock", lock)
 
 
 def _load_tournament_module():
