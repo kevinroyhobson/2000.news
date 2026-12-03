@@ -13,7 +13,7 @@ Stories stream -> subvert.py (starter) -> SubvertPipeline state machine
                                              |
                      submit_brainstorm  (one batch: 1 request/story)
                           poll ~2min intervals until the batch ends
-                     submit_generate    (one batch: 1 request/angle, ~5/story)
+                     submit_generate    (one batch: 1 request/angle, 7/story)
                           poll
                      save_headlines     -> SubvertedHeadlines table
 ```
@@ -27,9 +27,9 @@ Stories stream -> subvert.py (starter) -> SubvertPipeline state machine
 
 The two LLM stages:
 
-1. **Brainstorm** - Analyzes the headline and generates 4-5 comedic angles (puns, rhymes, pop culture refs, absurdist twists). Also pulls random words from the Words table for inspiration.
+1. **Brainstorm** - Analyzes the headline and generates 7 comedic angles, each a different type (puns, rhymes, pop culture refs, absurdist twists). Also pulls random words from the Words table for inspiration.
 
-2. **Generate** - For each angle, generates 3-4 polished headlines. Aims for SimCity 2000 newspaper vibe: zany, pithy, satirical.
+2. **Generate** - For each angle, generates 2 polished headlines. Aims for SimCity 2000 newspaper vibe: zany, pithy, satirical.
 
 Cross-story ranking happens later in the separate Tournament pipeline (same
 batch + state machine pattern), triggered off the SubvertedHeadlines stream.
