@@ -37,6 +37,7 @@ import anthropic
 from langfuse import get_client, observe
 
 from lib.anthropic_batches import check_batch_state, resolve_batch, submit_batch
+from lib.judging import EXEMPLAR_CACHE_KEY
 from lib.llm_json import parse_json_response
 from lib.ssm_secrets import get_secret
 
@@ -113,11 +114,10 @@ Return a JSON array with {ANGLES_PER_STORY} angles, each a DIFFERENT type:
 
 
 # The curation CLI (Scratch/curate_headlines.py) materializes the editor's
-# "outstanding" picks + rationales into this single item — the same source the
-# Tournament judge reads. Curated examples lead the few-shot section because
+# "outstanding" picks + rationales into the exemplar cache item — the same
+# source the headline judges read. Curated examples lead the few-shot section because
 # they carry the editor's taste directly, where judge-ranked picks only
 # approximate it.
-EXEMPLAR_CACHE_KEY = {'YearMonthDay': 'META', 'HeadlineId': 'outstanding_exemplars'}
 MAX_CURATED_FEW_SHOT = 4
 MAX_RANKED_FEW_SHOT = 2
 

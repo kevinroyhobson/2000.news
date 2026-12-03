@@ -9,8 +9,8 @@ Functions. The pattern is always:
     2. The state machine polls check_batch_state() until the batch has ended,
        or gives up after MAX_POLLS and marks the stage timed_out
     3. The next pipeline Lambda calls resolve_batch(), which returns results
-       keyed by custom_id and falls back to synchronous messages.create()
-       calls for anything the batch didn't successfully complete — individual
+       keyed by custom_id and falls back to synchronous streamed calls for
+       anything the batch didn't successfully complete — individual
        errored requests, or the whole batch on timeout
 
 Because of step 3, callers must be able to rebuild the request list they
@@ -132,8 +132,17 @@ def resolve_batch(client, batch, requests, sync_max_workers=8) -> dict:
     return resolved
 
 
+def _stream_to_completion(client, params):
+    with client.messages.stream(**params) as stream:
+        return stream.get_final_message()
+
+
 def run_synchronously(client, requests, max_workers=8) -> dict:
-    """Run requests as parallel messages.create calls at standard pricing.
+    """Run requests as parallel calls at standard pricing.
+
+    Each call streams because the SDK refuses non-streaming requests whose
+    max_tokens leaves room for a long generation, which judges that think at
+    length need.
 
     Returns the same {custom_id: {"text", "usage", "via": "sync"}} shape as
     resolve_batch; a failed request maps to {"error": str}.
@@ -141,7 +150,7 @@ def run_synchronously(client, requests, max_workers=8) -> dict:
     resolved = {}
     with ThreadPoolExecutor(max_workers=min(max_workers, len(requests))) as pool:
         futures = {
-            pool.submit(client.messages.create, **r["params"]): r["custom_id"]
+            pool.submit(_stream_to_completion, client, r["params"]): r["custom_id"]
             for r in requests
         }
         for future in as_completed(futures):

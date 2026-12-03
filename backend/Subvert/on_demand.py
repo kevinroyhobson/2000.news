@@ -3,7 +3,7 @@
 The scheduled path runs through Anthropic's Batch API because nobody is
 waiting on it. A story sent in from the Telegram channel has someone waiting
 for a reply, so its brainstorm and generate calls run as parallel
-messages.create calls instead: about a minute end to end at standard pricing
+synchronous calls instead: about a minute end to end at standard pricing
 on a few calls. The prompts, parsing and writes are the pipeline's own.
 
 Headlines are written with Deferred=True so the tournament stream trigger

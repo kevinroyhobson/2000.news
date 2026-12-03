@@ -18,30 +18,11 @@ import boto3
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from lib.ssm_secrets import get_secret  # noqa: E402
 
-# Pull the static system prompt from the judge's source
-from lib.curation import _read_static_system_prompt  # noqa: E402
-STATIC_PROMPT = _read_static_system_prompt()
+from lib.judging import TOURNAMENT_STATIC_PROMPT, load_exemplars_appendix  # noqa: E402
 
-# Pull cached exemplars from DDB (same logic Tournament uses at module load)
-dynamo = boto3.resource('dynamodb', region_name='us-east-2')
-t = dynamo.Table('SubvertedHeadlines')
-resp = t.get_item(Key={'YearMonthDay': 'META', 'HeadlineId': 'outstanding_exemplars'})
-item = resp.get('Item') or {}
-headlines = item.get('Headlines') or []
-print(f"Loaded {len(headlines)} cached exemplars from META.")
-
-# Build the appended exemplar block
-if headlines:
-    lines = ['', 'ADDITIONAL EXEMPLARS (recent headlines marked outstanding by the editor):', '']
-    for h in headlines:
-        lines.append(f'- "{h.get("Headline", "")}"')
-        if h.get('Rationale'):
-            lines.append(f'  Why it works: {h["Rationale"]}')
-    appendix = '\n'.join(lines)
-else:
-    appendix = ''
-
-SYSTEM_PROMPT = STATIC_PROMPT + appendix
+# The same system prompt the Tournament Lambda builds at module load
+table = boto3.resource('dynamodb', region_name='us-east-2').Table('SubvertedHeadlines')
+SYSTEM_PROMPT = TOURNAMENT_STATIC_PROMPT + load_exemplars_appendix(table)
 print(f"System prompt: {len(SYSTEM_PROMPT)} chars (~{len(SYSTEM_PROMPT)//4} tokens)")
 print()
 
