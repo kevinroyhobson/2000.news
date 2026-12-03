@@ -6,8 +6,10 @@ on the site reads:
 
     load -> submit -> poll -> process -> finalize   (release lock / self-restart)
 
-Every judge pass of an update goes out in one Anthropic message batch. Every
-task receives {"action": ..., "state": {...}} and returns the updated state.
+Every judge pass of an update goes out in one Anthropic message batch, with
+no full-price fallback: a pass the batch doesn't answer fails the update, and
+its headlines wait for the next one. Every task receives
+{"action": ..., "state": {...}} and returns the updated state.
 State carries headline references grouped by angle and one shuffle seed per
 pass, so process rebuilds exactly the requests submit sent; headline text is
 re-read from DynamoDB rather than carried in state:
@@ -22,7 +24,10 @@ re-read from DynamoDB rather than carried in state:
 Headline attributes it writes:
 - ShadowSeenAt: when the ranker first judged the headline.
 - ShadowRank: the headline's place in the running set, 1 best. Places 1-24
-  are the shadow front page. Removed once a headline drops out or ages out.
+  are the shadow front page. Removed once a headline drops out, or ages out
+  while its day is still among the partitions read; older places can be stale.
+- ShadowFailedUpdates: how many updates failed while the headline was new.
+  At ranking.MAX_FAILED_UPDATES the ranker gives up on it.
 """
 
 import datetime
@@ -100,9 +105,9 @@ def handler(event, context):
 
 def load(state: dict) -> dict:
     contenders = ranking.contenders(_recent_headlines(), _utc_now())
-    new_count = len(ranking.unseen(contenders))
+    new_count = len(ranking.unjudged(contenders))
     if not new_count:
-        print("No unseen headlines — skipping")
+        print("No unjudged headlines — skipping")
         return {**state, "phase": "skip"}
 
     groups = ranking.group_by_angle(contenders)
@@ -124,9 +129,14 @@ def submit(state: dict) -> dict:
 def process(state: dict) -> dict:
     pools = _pools(state)
     requests = _requests(pools)
-    results = resolve_batch(get_anthropic_client(), state["batch"], requests)
-    passes = [_judged(request, pools[request["custom_id"]], results[request["custom_id"]])
-              for request in requests]
+    results = resolve_batch(get_anthropic_client(), state["batch"], requests,
+                            sync_fallback=False)
+    try:
+        passes = [_judged(request, pools[request["custom_id"]], results[request["custom_id"]])
+                  for request in requests]
+    except ranking.UnusableRanking:
+        _record_failed_update(state["groups"])
+        raise
 
     running_set = ranking.merge(passes)
     _write_running_set(state["groups"], running_set)
@@ -135,7 +145,7 @@ def process(state: dict) -> dict:
 
 
 def finalize(state: dict) -> dict:
-    """Release the lock, then start a fresh execution if unseen headlines
+    """Release the lock, then start a fresh execution if unjudged headlines
     remain: ones past this update's story cap, or ones whose stream events
     found the lock held and left them to this run."""
     pipeline_lock.release(pipeline_lock.SHADOW_RANK, state["lock_token"])
@@ -147,12 +157,16 @@ def finalize(state: dict) -> dict:
     if lock_token is None:
         return {**state, "rerun": False}
 
-    execution = _sfn.start_execution(
-        stateMachineArn=os.environ["SHADOW_RANK_STATE_MACHINE_ARN"],
-        name=f"rerun-{uuid.uuid4().hex[:8]}",
-        input=json.dumps({"lock_token": lock_token}),
-    )
-    print(f"Unseen headlines remain — started {execution['executionArn']}")
+    try:
+        execution = _sfn.start_execution(
+            stateMachineArn=os.environ["SHADOW_RANK_STATE_MACHINE_ARN"],
+            name=f"rerun-{uuid.uuid4().hex[:8]}",
+            input=json.dumps({"lock_token": lock_token}),
+        )
+    except Exception:
+        pipeline_lock.release(pipeline_lock.SHADOW_RANK, lock_token)
+        raise
+    print(f"Unjudged headlines remain — started {execution['executionArn']}")
     return {**state, "rerun": True}
 
 
@@ -205,6 +219,19 @@ def _log_generation(params: dict, result: dict, metadata: dict):
     )
 
 
+def _record_failed_update(groups: list):
+    """Count the failure against the update's new headlines, so a pool that
+    fails every time is given up on instead of blocking every later update."""
+    contender_keys = {(ref["day"], ref["id"]) for group in groups for ref in group}
+    new_keys = [(h["day"], h["id"]) for h in ranking.unjudged(_recent_headlines())
+                if (h["day"], h["id"]) in contender_keys]
+    for key in new_keys:
+        _update_existing(key, UpdateExpression="ADD ShadowFailedUpdates :one",
+                         ExpressionAttributeValues={":one": 1})
+    print(f"Counted a failed update against {len(new_keys)} new headlines; "
+          f"headlines in {ranking.MAX_FAILED_UPDATES} failed updates are given up on")
+
+
 def _write_running_set(groups: list, running_set: list):
     """Mark every contender seen and give each its place in the running set
     (or take its place away), then strip places from headlines that aged out."""
@@ -232,8 +259,8 @@ def _record_judgment(key: tuple, place, seen_at: str):
 
 
 def _update_existing(key: tuple, **update):
-    """Update a headline only if it still exists, so one deleted mid-run
-    isn't recreated as a bare item."""
+    """Update a headline only if it still exists, because update_item
+    creates a missing item."""
     day, headline_id = key
     try:
         _headlines_table.update_item(
@@ -261,18 +288,19 @@ def _recent_headlines() -> list:
     today = datetime.datetime.now(ZoneInfo("America/New_York")).date()
     days = [(today - datetime.timedelta(days=n)).strftime("%Y%m%d")
             for n in range(_PARTITIONS_READ)]
-    return [_headline(item) for day in days for item in _query_day(day)]
+    return [ranking.headline_from_item(item) for day in days for item in _query_day(day)]
 
 
 def _query_day(day: str) -> list:
     query = {
         "KeyConditionExpression": Key("YearMonthDay").eq(day),
         "ProjectionExpression": "#day, #id, #text, #story, #angle, #created, "
-                                "#seen, #place, #deferred",
+                                "#seen, #place, #failed, #deferred",
         "ExpressionAttributeNames": {
             "#day": "YearMonthDay", "#id": "HeadlineId", "#text": "Headline",
             "#story": "StoryId", "#angle": "Angle", "#created": "CreateTime",
-            "#seen": "ShadowSeenAt", "#place": "ShadowRank", "#deferred": "Deferred",
+            "#seen": "ShadowSeenAt", "#place": "ShadowRank",
+            "#failed": "ShadowFailedUpdates", "#deferred": "Deferred",
         },
     }
     response = _headlines_table.query(**query)
@@ -281,20 +309,6 @@ def _query_day(day: str) -> list:
         response = _headlines_table.query(ExclusiveStartKey=response["LastEvaluatedKey"], **query)
         items.extend(response.get("Items", []))
     return items
-
-
-def _headline(item: dict) -> dict:
-    return {
-        "day": item["YearMonthDay"],
-        "id": item["HeadlineId"],
-        "headline": item["Headline"],
-        "story_id": item.get("StoryId", ""),
-        "angle": item.get("Angle", ""),
-        "create_time": item.get("CreateTime", ""),
-        "seen": "ShadowSeenAt" in item,
-        "shadow_rank": int(item["ShadowRank"]) if "ShadowRank" in item else None,
-        "deferred": item.get("Deferred", False),
-    }
 
 
 def _utc_now() -> datetime.datetime:

@@ -3,7 +3,7 @@ SubvertedHeadlines-stream trigger for the shadow ranker.
 
 Thin starter: takes the shadow rank lock, then starts one ShadowRankPipeline
 execution. When an update is already in flight, this exits — the running
-execution checks for unseen headlines before releasing the lock (see
+execution checks for unjudged headlines before releasing the lock (see
 pipeline.finalize).
 
 The stream records are only a signal that new headlines exist; the pipeline
@@ -32,7 +32,7 @@ def shadow_rank(event, context):
     lock_token = pipeline_lock.acquire(pipeline_lock.SHADOW_RANK)
     if lock_token is None:
         print("Shadow ranker already running — the in-flight execution checks "
-              "for unseen headlines before finishing.")
+              "for unjudged headlines before finishing.")
         return "Shadow ranker already running"
 
     try:

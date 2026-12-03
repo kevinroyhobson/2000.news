@@ -517,12 +517,16 @@ def finalize(state: dict) -> dict:
         return {**state, "rerun": False}
 
     day = days_needing_run[0]
-    execution = _sfn.start_execution(
-        stateMachineArn=os.environ["TOURNAMENT_STATE_MACHINE_ARN"],
-        name=f"{day}-rerun-{uuid.uuid4().hex[:8]}",
-        input=json.dumps({"day": day, "mode": "same_day",
-                          "lock_token": lock_token}),
-    )
+    try:
+        execution = _sfn.start_execution(
+            stateMachineArn=os.environ["TOURNAMENT_STATE_MACHINE_ARN"],
+            name=f"{day}-rerun-{uuid.uuid4().hex[:8]}",
+            input=json.dumps({"day": day, "mode": "same_day",
+                              "lock_token": lock_token}),
+        )
+    except Exception:
+        pipeline_lock.release(pipeline_lock.TOURNAMENT, lock_token)
+        raise
     print(f"Headlines for {days_needing_run} arrived mid-run — "
           f"started {execution['executionArn']}")
     return {**state, "rerun": True}

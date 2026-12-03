@@ -31,6 +31,10 @@ MAX_NEW_STORIES = 25
 # Room for long deliberation over a few hundred headlines; only generated
 # tokens are billed.
 MAX_TOKENS = 64000
+# Headlines in this many failed updates are given up on, so a pool the judge
+# won't rank (say, a refusal over one dark headline) can't hold back every
+# update after it until it ages out.
+MAX_FAILED_UPDATES = 2
 
 
 class UnusableRanking(Exception):
@@ -67,6 +71,24 @@ class Picks:
     rest: list  # unordered
 
 
+def headline_from_item(item: dict) -> dict:
+    """A SubvertedHeadlines item in the shape the ranker works with. Angle
+    and StoryId can be stored as null, so they fall back to empty strings to
+    keep group keys comparable."""
+    return {
+        "day": item["YearMonthDay"],
+        "id": item["HeadlineId"],
+        "headline": item["Headline"],
+        "story_id": item.get("StoryId") or "",
+        "angle": item.get("Angle") or "",
+        "create_time": item.get("CreateTime") or "",
+        "seen": "ShadowSeenAt" in item,
+        "shadow_rank": int(item["ShadowRank"]) if "ShadowRank" in item else None,
+        "failed_updates": int(item.get("ShadowFailedUpdates", 0)),
+        "deferred": item.get("Deferred", False),
+    }
+
+
 def window_start(now: datetime.datetime) -> str:
     """The oldest CreateTime still in contention. CreateTime is a naive UTC
     ISO string, so now is naive UTC too and the two compare as strings."""
@@ -78,22 +100,25 @@ def in_window(headlines: list, now: datetime.datetime) -> list:
     return [h for h in headlines if h["create_time"] >= start]
 
 
-def unseen(headlines: list) -> list:
-    return [h for h in headlines if not h["seen"]]
+def unjudged(headlines: list) -> list:
+    """Headlines the ranker still owes a judgment: never judged, and not
+    given up on after failed updates."""
+    return [h for h in headlines
+            if not h["seen"] and h["failed_updates"] < MAX_FAILED_UPDATES]
 
 
 def contenders(headlines: list, now: datetime.datetime) -> list:
-    """The running set plus the unseen headlines of up to MAX_NEW_STORIES
+    """The running set plus the unjudged headlines of up to MAX_NEW_STORIES
     stories, oldest stories first, all from the window."""
     recent = in_window(headlines, now)
     running_set = [h for h in recent if h["shadow_rank"] is not None]
-    return running_set + _oldest_stories(unseen(recent), MAX_NEW_STORIES)
+    return running_set + _oldest_stories(unjudged(recent), MAX_NEW_STORIES)
 
 
 def awaiting_judgment(headlines: list, now: datetime.datetime) -> list:
-    """Unseen headlines that should start an update. Headlines written on
+    """Unjudged headlines that should start an update. Headlines written on
     demand (Deferred) wait for the next update a scheduled fetch starts."""
-    return [h for h in unseen(in_window(headlines, now)) if not h["deferred"]]
+    return [h for h in unjudged(in_window(headlines, now)) if not h["deferred"]]
 
 
 def _oldest_stories(headlines: list, limit: int) -> list:
@@ -129,11 +154,21 @@ def build_pool(groups: list, seed: int) -> Pool:
         lines.append(f"[{group_label}]")
         versions = list(groups[group_index])
         rng.shuffle(versions)
-        for letter, h in zip(string.ascii_lowercase, versions):
-            label = group_label + letter
+        for version, h in enumerate(versions):
+            label = group_label + _version_letters(version)
             labels[label] = (group_index, (h["day"], h["id"]))
             lines.append(f"  {label}: {h['headline']}")
     return Pool("\n".join(lines), labels, len(groups))
+
+
+def _version_letters(version: int) -> str:
+    """a-z, then aa, ab and on, so a group of any size keeps every version."""
+    letters = ""
+    version += 1
+    while version:
+        version, remainder = divmod(version - 1, 26)
+        letters = string.ascii_lowercase[remainder] + letters
+    return letters
 
 
 def judge_prompt(pool: Pool) -> str:

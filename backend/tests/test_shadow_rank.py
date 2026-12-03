@@ -34,11 +34,11 @@ ranking = _load("shadow_ranking_module", "ShadowRank/ranking.py", {
 
 
 def _headline(id, story="s1", angle="pun", hours_old=1, seen=False, place=None,
-              deferred=False, day="20261203"):
+              deferred=False, failed_updates=0, day="20261203"):
     created = (NOW - datetime.timedelta(hours=hours_old)).isoformat()
     return {"day": day, "id": id, "headline": f"Headline {id}", "story_id": story,
             "angle": angle, "create_time": created, "seen": seen,
-            "shadow_rank": place, "deferred": deferred}
+            "shadow_rank": place, "failed_updates": failed_updates, "deferred": deferred}
 
 
 # --- who is in contention -------------------------------------------------
@@ -73,6 +73,33 @@ def test_only_undeferred_unseen_headlines_in_the_window_await_judgment():
     assert [h["id"] for h in ranking.awaiting_judgment(headlines, NOW)] == ["waiting"]
 
 
+def test_headlines_in_too_many_failed_updates_are_given_up_on():
+    retrying = _headline("retrying", story="s1", failed_updates=1)
+    given_up = _headline("given_up", story="s2", failed_updates=2)
+
+    assert [h["id"] for h in ranking.contenders([retrying, given_up], NOW)] == ["retrying"]
+    assert [h["id"] for h in ranking.awaiting_judgment([retrying, given_up], NOW)] == ["retrying"]
+
+
+def test_items_with_null_angle_or_story_still_group():
+    items = [
+        {"YearMonthDay": "20261203", "HeadlineId": "a", "Headline": "A",
+         "StoryId": "s1", "Angle": None, "CreateTime": "2026-12-03T10:00:00"},
+        {"YearMonthDay": "20261203", "HeadlineId": "b", "Headline": "B",
+         "StoryId": "s1", "Angle": "pun", "CreateTime": "2026-12-03T10:00:00",
+         "ShadowSeenAt": "x", "ShadowRank": 4, "ShadowFailedUpdates": 1},
+        {"YearMonthDay": "20261203", "HeadlineId": "c", "Headline": "C",
+         "StoryId": None, "CreateTime": "2026-12-03T10:00:00"},
+    ]
+
+    headlines = [ranking.headline_from_item(item) for item in items]
+
+    assert (headlines[0]["angle"], headlines[2]["story_id"]) == ("", "")
+    assert (headlines[1]["seen"], headlines[1]["shadow_rank"], headlines[1]["failed_updates"]) == \
+        (True, 4, 1)
+    assert len(ranking.group_by_angle(headlines)) == 3
+
+
 def test_versions_of_one_angle_share_a_group():
     headlines = [_headline("a1", angle="pun"), _headline("b1", angle="format"),
                  _headline("a2", angle="pun"), _headline("c1", story="s2", angle="pun")]
@@ -105,6 +132,13 @@ def test_pool_labels_name_each_version_within_its_group():
     assert a1_group == a2_group == 0
     assert a1_label[:-1] == a2_label[:-1]
     assert f"{a1_label}: Headline a1" in pool.text
+
+
+def test_a_group_past_26_versions_keeps_every_version():
+    pool = ranking.build_pool([[_headline(f"h{n}") for n in range(30)]], 1)
+
+    assert pool.headline_count == 30
+    assert {"g0a", "g0z", "g0aa", "g0ad"} <= set(pool.labels)
 
 
 def test_a_small_pool_asks_for_no_more_picks_than_it_has_angles():

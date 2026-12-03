@@ -86,7 +86,7 @@ def _usage_dict(usage) -> dict:
     return d
 
 
-def resolve_batch(client, batch, requests, sync_max_workers=8) -> dict:
+def resolve_batch(client, batch, requests, sync_max_workers=8, sync_fallback=True) -> dict:
     """
     Collect a result for every request of a submitted batch.
 
@@ -95,17 +95,23 @@ def resolve_batch(client, batch, requests, sync_max_workers=8) -> dict:
 
     Returns {custom_id: {"text": str, "usage": dict, "via": "batch"|"sync"}}.
     Results stream back in arbitrary order, so everything is keyed by
-    custom_id. Requests whose batch result is missing, errored, canceled, or
-    expired are retried synchronously at standard pricing; if the sync call
-    also fails, the entry is {"error": str} and the caller decides how to
-    degrade.
+    custom_id. Requests whose batch result is missing, errored, canceled,
+    expired or without a text answer are retried synchronously at standard
+    pricing; if the sync call also fails, the entry is {"error": str} and the
+    caller decides how to degrade.
+
+    With sync_fallback=False nothing runs at standard pricing: a request
+    without a batch answer maps straight to {"error": reason}, for callers
+    that would rather fail than pay full price for an answer likely to come
+    back the same.
     """
     batch_id = batch["batch_id"]
     if batch.get("timed_out"):
-        print(f"[batches] {batch_id} timed out — canceling, then sync fallback")
+        print(f"[batches] {batch_id} timed out — canceling to read what finished")
         _cancel_and_drain(client, batch_id)
 
     resolved = {}
+    failures = {}
     try:
         for result in client.messages.batches.results(batch_id):
             if result.result.type == "succeeded":
@@ -117,17 +123,21 @@ def resolve_batch(client, batch, requests, sync_max_workers=8) -> dict:
                         "via": "batch",
                     }
                 except RuntimeError as e:
-                    print(f"[batches] {result.custom_id}: {e}")
+                    failures[result.custom_id] = str(e)
             else:
-                print(f"[batches] {result.custom_id}: {result.result.type}")
+                failures[result.custom_id] = f"batch result {result.result.type}"
     except Exception as e:
-        # Results unreadable (e.g. cancel never settled) — sync everything.
+        # Results unreadable (e.g. cancel never settled): every request is a straggler.
         print(f"[batches] Could not read results for {batch_id}: {e}")
+    for custom_id, reason in failures.items():
+        print(f"[batches] {custom_id}: {reason}")
 
     stragglers = [r for r in requests if r["custom_id"] not in resolved]
-    if stragglers:
+    if stragglers and sync_fallback:
         print(f"[batches] Sync fallback for {len(stragglers)}/{len(requests)} requests")
         resolved.update(run_synchronously(client, stragglers, max_workers=sync_max_workers))
+    for r in stragglers:
+        resolved.setdefault(r["custom_id"], {"error": failures.get(r["custom_id"], "no batch result")})
 
     return resolved
 
