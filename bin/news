@@ -22,6 +22,10 @@ Curation & evaluation:
                       (--lists | --tally)
   cache-test          Verify Opus prompt caching against the live system prompt
 
+Prompts:
+  prompts             Render every prompt into prompts/ from prompts/snapshot.json
+                      (--refresh retakes the snapshot from prod first, ~2 MB)
+
 Instagram:
   insta <url>         Render a headline permalink as a 4:5 feed image
   insta-why           Render the README as a 9:16 GitHub-style story for the "why?" highlight
@@ -58,6 +62,7 @@ case "$cmd" in
     analyze)        run_python Scratch/analyze_grades.py "$@" ;;
     shadow)         run_python Scratch/grade_shadow.py "$@" ;;
     cache-test)     run_python Scratch/test_cache_hit.py "$@" ;;
+    prompts)        run_python Scratch/render_prompts.py "$@" ;;
     insta)          run_python Scratch/instagram_render.py post "$@" ;;
     insta-why)      run_python Scratch/instagram_render.py why "$@" ;;
     telegram-webhook) run_python Scratch/telegram_webhook.py "$@" ;;
