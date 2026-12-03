@@ -84,6 +84,15 @@ def _missing_answer(message) -> str:
     return f"no text block (stop_reason={message.stop_reason})"
 
 
+def _unanswered(result, batch) -> str:
+    if result.type == "errored":
+        error = result.error.error
+        return f"batch result errored ({error.type}: {error.message})"
+    if result.type == "canceled" and batch.get("timed_out"):
+        return "batch timed out"
+    return f"batch result {result.type}"
+
+
 def _usage_dict(usage) -> dict:
     d = {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens}
     for field in ("cache_creation_input_tokens", "cache_read_input_tokens"):
@@ -134,7 +143,9 @@ def resolve_batch(client, batch, requests, sync_max_workers=8, sync_fallback=Tru
                 except RuntimeError as e:
                     failures[result.custom_id] = {"error": str(e), "answered": True}
             else:
-                failures[result.custom_id] = {"error": f"batch result {result.result.type}",
+                if result.result.type == "errored":
+                    print(f"[batches] {result.custom_id} errored: {result.result.error}")
+                failures[result.custom_id] = {"error": _unanswered(result.result, batch),
                                               "answered": False}
     except Exception as e:
         print(f"[batches] Could not read results for {batch_id}: {e}")

@@ -27,9 +27,14 @@ def _message(text=None, stop_reason="end_turn", refusal_category=None):
                                  stop_details=stop_details)
 
 
-def _result(custom_id, type, message=None):
+def _result(custom_id, type, message=None, error=None):
     return types.SimpleNamespace(custom_id=custom_id,
-                                 result=types.SimpleNamespace(type=type, message=message))
+                                 result=types.SimpleNamespace(type=type, message=message, error=error))
+
+
+def _error(type, message):
+    return types.SimpleNamespace(type="error", request_id="req_1",
+                                 error=types.SimpleNamespace(type=type, message=message))
 
 
 class _Stream:
@@ -62,7 +67,7 @@ REQUESTS = [{"custom_id": custom_id, "params": {"model": "m"}}
 RESULTS = [
     _result("answered", "succeeded", _message("ok")),
     _result("refused", "succeeded", _message(stop_reason="refusal", refusal_category="cyber")),
-    _result("errored", "errored"),
+    _result("errored", "errored", error=_error("invalid_request_error", "effort: bad value")),
 ]
 
 
@@ -84,7 +89,8 @@ def test_without_sync_fallback_nothing_reruns_and_each_failure_says_why():
 
     assert resolved["answered"]["text"] == "ok"
     assert resolved["refused"] == {"error": "refusal (cyber)", "answered": True}
-    assert resolved["errored"] == {"error": "batch result errored", "answered": False}
+    assert resolved["errored"] == {
+        "error": "batch result errored (invalid_request_error: effort: bad value)", "answered": False}
     assert streamed == []
 
 
@@ -100,6 +106,16 @@ def test_without_sync_fallback_an_unreadable_batch_raises_so_a_retry_can_read_it
         batches.resolve_batch(client, {"batch_id": "b"}, REQUESTS, sync_fallback=False)
     assert streamed == []
 
+
+
+def test_a_batch_canceled_at_the_time_limit_says_it_timed_out(monkeypatch):
+    client, _ = _client([_result("answered", "canceled")])
+    monkeypatch.setattr(batches, "_cancel_and_drain", lambda client, batch_id: True)
+
+    resolved = batches.resolve_batch(client, {"batch_id": "b", "timed_out": True}, REQUESTS[:1],
+                                     sync_fallback=False)
+
+    assert resolved["answered"] == {"error": "batch timed out", "answered": False}
 
 def test_a_refusal_without_a_category_still_says_refusal():
     with pytest.raises(RuntimeError, match=r"^refusal \(no category\)$"):

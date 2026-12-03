@@ -139,12 +139,15 @@ def process(state: dict) -> dict:
     requests = _requests(pools)
     results = resolve_batch(get_anthropic_client(), state["batch"], requests,
                             sync_fallback=False)
-    try:
-        passes = [_judged(request, pools[request["custom_id"]], results[request["custom_id"]])
-                  for request in requests]
-    except ranking.UnusableRanking:
-        _record_failed_update(state["groups"], state["batch"]["batch_id"])
-        raise
+    passes, failures = [], []
+    for request in requests:
+        custom_id = request["custom_id"]
+        try:
+            passes.append(_judged(request, pools[custom_id], results[custom_id]))
+        except (ranking.UnusableRanking, UnansweredPass) as failure:
+            failures.append(failure)
+    if failures:
+        _fail_update(state, failures)
 
     running_set = ranking.merge(passes)
     _write_running_set(state["groups"], running_set)
@@ -232,6 +235,17 @@ def _log_generation(params: dict, result: dict, metadata: dict):
         usage_details=result["usage"],
         metadata=metadata,
     )
+
+
+def _fail_update(state: dict, failures: list):
+    """Raise the update's most telling failure. A pass that answered unusably
+    says something about the pool, so it strikes the new headlines and is the
+    one raised, whichever pass it was."""
+    unusable = [f for f in failures if isinstance(f, ranking.UnusableRanking)]
+    if unusable:
+        _record_failed_update(state["groups"], state["batch"]["batch_id"])
+        raise unusable[0]
+    raise failures[0]
 
 
 def _record_failed_update(groups: list, batch_id: str):

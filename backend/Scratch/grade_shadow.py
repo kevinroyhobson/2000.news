@@ -41,6 +41,9 @@ from boto3.dynamodb.conditions import Key
 FRONT_PAGE = 24
 # /today ranks from today and the two days before (NY).
 TOURNAMENT_DAYS = 3
+# Longer than a headline normally waits for its update: a deferred headline
+# waits for the next scheduled fetch, up to nine hours overnight.
+UNJUDGED_WARNING_HOURS = 12
 GRADES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'grades_shadow.jsonl')
 
 BOLD = '\033[1m'
@@ -227,6 +230,13 @@ def main():
         print_tally()
         return
 
+    # Checked before the read, because a run that starts after this check
+    # can't write CrossDayRank until its batches come back.
+    if not args.lists and tournament_running():
+        print(f"{BOLD}The tournament is mid-run{RESET}, so its ranks are stale until it finishes. "
+              "Grade once it's done; --lists shows where things stand now.")
+        return
+
     headlines = fetch_tournament_days()
     warn_about_unjudged_headlines(headlines)
     shadow_judged = comparable(headlines)
@@ -239,22 +249,22 @@ def main():
     if args.lists:
         print_lists(shadow, live)
         return
-    if tournament_running():
-        print(f"{BOLD}The tournament is mid-run{RESET}, so its ranks are stale until it finishes. "
-              "Grade once it's done; --lists shows where things stand now.")
-        return
     grade(disagreement_pairs(shadow, live, graded_headlines(load_records())))
     print_tally()
     print_lists(shadow, live)
 
 
 def warn_about_unjudged_headlines(headlines: list):
-    """Headlines a failed shadow update left unjudged, still waiting or given
-    up on, are missing from both lists."""
-    unjudged = [h for h in headlines if h.get('ShadowFailedBatches') and 'ShadowSeenAt' not in h]
+    """Headlines the shadow should have judged by now are missing from both
+    lists: ones in a failed update, and ones older than any normal wait, which
+    is how a batch that never answers shows up."""
+    overdue = (datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+               - datetime.timedelta(hours=UNJUDGED_WARNING_HOURS)).isoformat()
+    unjudged = [h for h in headlines if 'ShadowSeenAt' not in h
+                and (h.get('ShadowFailedBatches') or h.get('CreateTime', '') < overdue)]
     if unjudged:
-        print(f"{BOLD}{len(unjudged)} headlines from these days are unjudged after failed shadow "
-              f"updates.{RESET} See the ShadowRankPipeline executions in Step Functions.\n")
+        print(f"{BOLD}{len(unjudged)} headlines from these days are still unjudged by the shadow "
+              f"ranker.{RESET} See the ShadowRankPipeline executions in Step Functions.\n")
 
 
 if __name__ == '__main__':
