@@ -241,7 +241,9 @@ Resources:
             MaximumRetryAttempts: 1
             FilterCriteria:
               Filters:
-                - Pattern: '{"eventName": ["INSERT"]}'
+                # New headlines only: the META partition's lock items are
+                # inserted every time a pipeline takes its lock.
+                - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"YearMonthDay": {"S": [{"anything-but": ["META"]}]}}}}'
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref SubvertedHeadlines
@@ -301,6 +303,79 @@ Resources:
       Policies:
         - LambdaInvokePolicy:
             FunctionName: !Ref TournamentPipelineFunction
+
+  # Shadow ranker, an experiment beside the tournament: Fable ranks the last
+  # 72 hours of headlines into a running set written to ShadowRank, for blind
+  # grading against the tournament (Scratch/grade_shadow.py). Nothing on the
+  # site reads ShadowRank. The trigger is this stream's second reader, the
+  # most a DynamoDB stream shard supports without throttling.
+  ShadowRank:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: ShadowRank/trigger.shadow_rank
+      Runtime: python3.14
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          SHADOW_RANK_STATE_MACHINE_ARN: !Ref ShadowRankPipeline
+      Events:
+        HeadlineStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt SubvertedHeadlines.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 1000
+            MaximumBatchingWindowInSeconds: 300
+            MaximumRetryAttempts: 1
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"YearMonthDay": {"S": [{"anything-but": ["META"]}]}}}}'
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SubvertedHeadlines
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: !GetAtt ShadowRankPipeline.Name
+
+  # Step Functions task handler for the shadow ranker: both judge passes go
+  # out as one Anthropic batch. Sized for the sync-fallback path, where a
+  # timed-out batch re-runs both passes as parallel streamed calls.
+  ShadowRankPipelineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: ShadowRank/pipeline.handler
+      Runtime: python3.14
+      MemorySize: 1024
+      Timeout: 900
+      Environment:
+        Variables:
+          SHADOW_RANK_MODEL: claude-fable-5-2
+          SHADOW_RANK_EFFORT: "high"
+          SHADOW_RANK_PASSES: "2"
+          # Composed from the fixed state machine name for the same reason as
+          # TOURNAMENT_STATE_MACHINE_ARN: a !Ref would be circular.
+          SHADOW_RANK_STATE_MACHINE_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:ShadowRankPipeline
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SubvertedHeadlines
+        - SSMParameterReadPolicy:
+            ParameterName: 2000news/*
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: ShadowRankPipeline
+
+  ShadowRankPipeline:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      # Fixed name so ShadowRankPipelineFunction can reference its own state
+      # machine (see SHADOW_RANK_STATE_MACHINE_ARN above).
+      Name: ShadowRankPipeline
+      Type: STANDARD
+      DefinitionUri: statemachines/shadow_rank_pipeline.asl.json
+      DefinitionSubstitutions:
+        ShadowRankPipelineFunctionArn: !GetAtt ShadowRankPipelineFunction.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ShadowRankPipelineFunction
 
   Get:
     Type: AWS::Serverless::Function

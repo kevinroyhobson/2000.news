@@ -1,0 +1,302 @@
+{
+  "Comment": "Shadow ranker: load the running set and new headlines -> one Anthropic Message Batch holding every judge pass -> merge the passes and write ShadowRank. The poll loop gives the batch ~3h (90 polls x 120s) before marking it timed_out; process then cancels the batch and re-runs its requests synchronously. A pass with no usable ranking fails the run without a retry, since a retry would buy the same answer at full price. Every task Catch routes through ReleaseLockOnError, which frees the shadow rank lock.",
+  "StartAt": "Load",
+  "States": {
+    "Load": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "load",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnError"
+        }
+      ],
+      "Next": "RouteWork"
+    },
+    "RouteWork": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.phase",
+          "StringEquals": "skip",
+          "Next": "Finalize"
+        }
+      ],
+      "Default": "Submit"
+    },
+    "Submit": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "submit",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnError"
+        }
+      ],
+      "Next": "WaitForBatch"
+    },
+    "WaitForBatch": {
+      "Type": "Wait",
+      "Seconds": 120,
+      "Next": "CheckBatch"
+    },
+    "CheckBatch": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "check_batch",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 5,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnError"
+        }
+      ],
+      "Next": "IsBatchDone"
+    },
+    "IsBatchDone": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.batch.status",
+          "StringEquals": "ended",
+          "Next": "Process"
+        },
+        {
+          "Variable": "$.batch.polls",
+          "NumericGreaterThanEquals": 90,
+          "Next": "BatchTimedOut"
+        }
+      ],
+      "Default": "WaitForBatch"
+    },
+    "BatchTimedOut": {
+      "Type": "Pass",
+      "Result": true,
+      "ResultPath": "$.batch.timed_out",
+      "Next": "Process"
+    },
+    "Process": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "process",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "UnusableRanking"
+          ],
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnError"
+        }
+      ],
+      "Next": "Finalize"
+    },
+    "Finalize": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "finalize",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnError"
+        }
+      ],
+      "End": true
+    },
+    "ReleaseLockOnError": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "abort",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.abort_error",
+          "Next": "ShadowRankFailed"
+        }
+      ],
+      "Next": "ShadowRankFailed"
+    },
+    "ShadowRankFailed": {
+      "Type": "Fail",
+      "Error": "ShadowRankPipelineFailed",
+      "Cause": "A pipeline task failed; see $.error in the execution history. The lock was released (or will expire on its own)."
+    }
+  }
+}
