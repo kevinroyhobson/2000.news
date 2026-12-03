@@ -338,8 +338,7 @@ Resources:
             StateMachineName: !GetAtt ShadowRankPipeline.Name
 
   # Step Functions task handler for the shadow ranker: both judge passes go
-  # out as one Anthropic batch. Sized for the sync-fallback path, where a
-  # timed-out batch re-runs both passes as parallel streamed calls.
+  # out as one Anthropic batch, with no full-price fallback.
   ShadowRankPipelineFunction:
     Type: AWS::Serverless::Function
     Properties:

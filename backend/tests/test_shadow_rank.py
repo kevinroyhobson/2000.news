@@ -87,7 +87,7 @@ def test_items_with_null_angle_or_story_still_group():
          "StoryId": "s1", "Angle": None, "CreateTime": "2026-12-03T10:00:00"},
         {"YearMonthDay": "20261203", "HeadlineId": "b", "Headline": "B",
          "StoryId": "s1", "Angle": "pun", "CreateTime": "2026-12-03T10:00:00",
-         "ShadowSeenAt": "x", "ShadowRank": 4, "ShadowFailedUpdates": 1},
+         "ShadowSeenAt": "x", "ShadowRank": 4, "ShadowFailedBatches": {"batch1"}},
         {"YearMonthDay": "20261203", "HeadlineId": "c", "Headline": "C",
          "StoryId": None, "CreateTime": "2026-12-03T10:00:00"},
     ]
@@ -288,6 +288,15 @@ def test_a_refusal_posts_its_category_to_the_channel(monkeypatch):
     alert.post_failure({"Error": "UnusableRanking", "Cause": cause})
 
     assert sent == [("@channel", "Shadow ranker failed: refusal (cyber)")]
+
+
+def test_an_unanswered_pass_posts_why():
+    alert = _load_alert([])
+    cause = json.dumps({"errorType": "UnansweredPass", "errorMessage": "batch result canceled"})
+
+    message = alert.failure_message({"Error": "UnansweredPass", "Cause": cause})
+
+    assert message == "Shadow ranker failed: batch result canceled"
 
 
 def test_any_other_failure_is_named_by_its_error_type():

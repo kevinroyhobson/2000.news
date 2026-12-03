@@ -7,7 +7,7 @@ on the site reads:
     load -> submit -> poll -> process -> finalize   (release lock / self-restart)
 
 Every judge pass of an update goes out in one Anthropic message batch, with
-no full-price fallback: a pass the batch doesn't answer fails the update, and
+no full-price fallback: a pass without a usable answer fails the update, and
 its headlines wait for the next one. Every task receives
 {"action": ..., "state": {...}} and returns the updated state.
 State carries headline references grouped by angle and one shuffle seed per
@@ -26,8 +26,10 @@ Headline attributes it writes:
 - ShadowRank: the headline's place in the running set, 1 best. Places 1-24
   are the shadow front page. Removed once a headline drops out, or ages out
   while its day is still among the partitions read; older places can be stale.
-- ShadowFailedUpdates: how many updates failed while the headline was new.
-  At ranking.MAX_FAILED_UPDATES the ranker gives up on it.
+- ShadowFailedBatches: the batches of failed updates the headline was new in,
+  counting only failures where the judge answered and the answer was
+  unusable. At ranking.MAX_FAILED_UPDATES the ranker gives up on it. A set
+  keyed by batch, so a retried Process counts its update once.
 """
 
 import datetime
@@ -66,6 +68,12 @@ SYSTEM_PROMPT = JUDGING_CRITERIA + load_exemplars_appendix(_headlines_table)
 # Day partitions that can hold a headline written inside the window, plus one
 # older day so headlines that aged out of the window lose their ShadowRank.
 _PARTITIONS_READ = ranking.WINDOW_HOURS // 24 + 2
+
+
+class UnansweredPass(Exception):
+    """The batch never answered a judge pass: canceled, expired, errored or
+    missing. That says nothing about the pool, so the update fails without a
+    strike and its headlines retry in the next one."""
 
 _anthropic_client = None
 
@@ -135,7 +143,7 @@ def process(state: dict) -> dict:
         passes = [_judged(request, pools[request["custom_id"]], results[request["custom_id"]])
                   for request in requests]
     except ranking.UnusableRanking:
-        _record_failed_update(state["groups"])
+        _record_failed_update(state["groups"], state["batch"]["batch_id"])
         raise
 
     running_set = ranking.merge(passes)
@@ -197,7 +205,9 @@ def _requests(pools: dict) -> list:
 def _judged(request: dict, pool: ranking.Pool, result: dict) -> ranking.Picks:
     custom_id = request["custom_id"]
     if "error" in result:
-        raise ranking.UnusableRanking(result["error"])
+        if result["answered"]:
+            raise ranking.UnusableRanking(result["error"])
+        raise UnansweredPass(result["error"])
     _log_generation(request["params"], result, metadata={
         "pass": custom_id, "via": result["via"],
         "headlines": pool.headline_count, "groups": pool.group_count,
@@ -224,15 +234,16 @@ def _log_generation(params: dict, result: dict, metadata: dict):
     )
 
 
-def _record_failed_update(groups: list):
-    """Count the failure against the update's new headlines, so a pool that
-    fails every time is given up on instead of blocking every later update."""
+def _record_failed_update(groups: list, batch_id: str):
+    """Strike the update's new headlines once for this batch. At
+    ranking.MAX_FAILED_UPDATES strikes the ranker gives up on them, because a
+    pool the judge won't rank fails the same way every time."""
     contender_keys = {(ref["day"], ref["id"]) for group in groups for ref in group}
     new_keys = [(h["day"], h["id"]) for h in ranking.unjudged(_recent_headlines())
                 if (h["day"], h["id"]) in contender_keys]
     for key in new_keys:
-        _update_existing(key, UpdateExpression="ADD ShadowFailedUpdates :one",
-                         ExpressionAttributeValues={":one": 1})
+        _update_existing(key, UpdateExpression="ADD ShadowFailedBatches :batch",
+                         ExpressionAttributeValues={":batch": {batch_id}})
     print(f"Counted a failed update against {len(new_keys)} new headlines; "
           f"headlines in {ranking.MAX_FAILED_UPDATES} failed updates are given up on")
 
@@ -305,7 +316,7 @@ def _query_day(day: str) -> list:
             "#day": "YearMonthDay", "#id": "HeadlineId", "#text": "Headline",
             "#story": "StoryId", "#angle": "Angle", "#created": "CreateTime",
             "#seen": "ShadowSeenAt", "#place": "ShadowRank",
-            "#failed": "ShadowFailedUpdates", "#deferred": "Deferred",
+            "#failed": "ShadowFailedBatches", "#deferred": "Deferred",
         },
     }
     response = _headlines_table.query(**query)

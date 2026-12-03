@@ -107,10 +107,12 @@ def resolve_batch(client, batch, requests, sync_max_workers=8, sync_fallback=Tru
     pricing; if the sync call also fails, the entry is {"error": str} and the
     caller decides how to degrade.
 
-    With sync_fallback=False nothing runs at standard pricing: a request
-    without a batch answer maps straight to {"error": reason}, for callers
+    With sync_fallback=False nothing runs at standard pricing, for callers
     that would rather fail than pay full price for an answer likely to come
-    back the same.
+    back the same. A request without a usable batch answer maps straight to
+    {"error": reason, "answered": bool}, where answered means the model
+    replied but without a text answer (a refusal, say), and an error reading
+    the results propagates so a retry can read them again.
     """
     batch_id = batch["batch_id"]
     if batch.get("timed_out"):
@@ -130,21 +132,25 @@ def resolve_batch(client, batch, requests, sync_max_workers=8, sync_fallback=Tru
                         "via": "batch",
                     }
                 except RuntimeError as e:
-                    failures[result.custom_id] = str(e)
+                    failures[result.custom_id] = {"error": str(e), "answered": True}
             else:
-                failures[result.custom_id] = f"batch result {result.result.type}"
+                failures[result.custom_id] = {"error": f"batch result {result.result.type}",
+                                              "answered": False}
     except Exception as e:
-        # Results unreadable (e.g. cancel never settled): every request is a straggler.
         print(f"[batches] Could not read results for {batch_id}: {e}")
-    for custom_id, reason in failures.items():
-        print(f"[batches] {custom_id}: {reason}")
+        if not sync_fallback:
+            raise
+        # Results unreadable (e.g. cancel never settled): every request is a straggler.
+    for custom_id, failure in failures.items():
+        print(f"[batches] {custom_id}: {failure['error']}")
 
     stragglers = [r for r in requests if r["custom_id"] not in resolved]
     if stragglers and sync_fallback:
         print(f"[batches] Sync fallback for {len(stragglers)}/{len(requests)} requests")
         resolved.update(run_synchronously(client, stragglers, max_workers=sync_max_workers))
     for r in stragglers:
-        resolved.setdefault(r["custom_id"], {"error": failures.get(r["custom_id"], "no batch result")})
+        resolved.setdefault(r["custom_id"], failures.get(r["custom_id"],
+                                                         {"error": "no batch result", "answered": False}))
 
     return resolved
 

@@ -31,9 +31,9 @@ MAX_NEW_STORIES = 25
 # Room for long deliberation over a few hundred headlines; only generated
 # tokens are billed.
 MAX_TOKENS = 64000
-# Headlines in this many failed updates are given up on, so a pool the judge
-# won't rank (say, a refusal over one dark headline) can't hold back every
-# update after it until it ages out.
+# Headlines in this many failed updates are given up on, because a pool the
+# judge won't rank (say, a refusal over one dark headline) fails the same way
+# every time.
 MAX_FAILED_UPDATES = 2
 
 
@@ -84,7 +84,7 @@ def headline_from_item(item: dict) -> dict:
         "create_time": item.get("CreateTime") or "",
         "seen": "ShadowSeenAt" in item,
         "shadow_rank": int(item["ShadowRank"]) if "ShadowRank" in item else None,
-        "failed_updates": int(item.get("ShadowFailedUpdates", 0)),
+        "failed_updates": len(item.get("ShadowFailedBatches") or ()),
         "deferred": item.get("Deferred", False),
     }
 

@@ -3,10 +3,12 @@
 Blind A/B grading of the shadow ranker against the tournament.
 
 Takes each judge's top 24 from the same headlines: the days /today ranks
-from, limited to headlines the shadow has judged. The shadow's order is
+from, limited to headlines both the tournament and the shadow have judged.
+Grading waits while the tournament is mid-run, because its ranks are stale
+until its cross-day pass finishes. The shadow's order is
 ShadowRank, the tournament's is CrossDayRank (the judge's own order, before
 curation grades reorder /today). Headlines both picked are set aside, and
-the rest pair up by place: the shadow's best pick the tournament left out
+the rest pair up in order: the shadow's best pick the tournament left out
 against the tournament's best pick the shadow left out, and so on down. You
 pick the funnier of each pair without knowing which side is which, and the
 tally says whose taste matches yours.
@@ -30,6 +32,7 @@ import json
 import math
 import os
 import random
+import time
 from zoneinfo import ZoneInfo
 
 import boto3
@@ -45,8 +48,18 @@ DIM = '\033[2m'
 RESET = '\033[0m'
 
 
+def headlines_table():
+    return boto3.resource('dynamodb', region_name='us-east-2').Table('SubvertedHeadlines')
+
+
+def tournament_running() -> bool:
+    lock = headlines_table().get_item(
+        Key={'YearMonthDay': 'META', 'HeadlineId': 'tournament_lock'}).get('Item')
+    return lock is not None and int(lock['ExpiresAt']) >= time.time()
+
+
 def fetch_tournament_days() -> list:
-    table = boto3.resource('dynamodb', region_name='us-east-2').Table('SubvertedHeadlines')
+    table = headlines_table()
     today = datetime.datetime.now(ZoneInfo('America/New_York'))
     headlines = []
     for offset in range(TOURNAMENT_DAYS):
@@ -62,8 +75,8 @@ def fetch_tournament_days() -> list:
 
 def comparable(headlines: list) -> list:
     """Headlines both judges could have picked: the tournament ranks these
-    days, and the shadow has judged these headlines."""
-    return [h for h in headlines if 'ShadowSeenAt' in h]
+    days, and both judges have seen these headlines."""
+    return [h for h in headlines if 'ShadowSeenAt' in h and 'TournamentBatch' in h]
 
 
 def front_page(headlines: list, rank_field: str) -> list:
@@ -76,13 +89,14 @@ def key(h: dict) -> tuple:
 
 
 def disagreement_pairs(shadow: list, live: list, graded: set) -> list:
-    """(place, shadow pick, live pick), pairing the lists' exclusive picks
-    that haven't been graded yet, best with best."""
+    """(shadow pick, live pick) pairs of the lists' exclusive picks that
+    haven't been graded yet: each side's best, then each side's next, and so
+    on. Each record keeps both headlines' own ranks."""
     shadow_keys = {key(h) for h in shadow}
     live_keys = {key(h) for h in live}
     shadow_only = [h for h in shadow if key(h) not in live_keys | graded]
     live_only = [h for h in live if key(h) not in shadow_keys | graded]
-    return [(place, s, l) for place, (s, l) in enumerate(zip(shadow_only, live_only), start=1)]
+    return list(zip(shadow_only, live_only))
 
 
 def load_records() -> list:
@@ -117,7 +131,7 @@ def grade(pairs: list) -> int:
     random.shuffle(pairs)
     graded = 0
     with open(GRADES_PATH, 'a') as f:
-        for i, (place, shadow, live) in enumerate(pairs):
+        for i, (shadow, live) in enumerate(pairs):
             sides = [('shadow', shadow), ('live', live)]
             random.shuffle(sides)
             print(f"\n{BOLD}── pair {i + 1}/{len(pairs)} ──{RESET}\n")
@@ -130,7 +144,6 @@ def grade(pairs: list) -> int:
                 continue
             record = {
                 'timestamp': datetime.datetime.now().isoformat(),
-                'place': place,
                 'shadow': to_record(shadow, 'ShadowRank'),
                 'live': to_record(live, 'CrossDayRank'),
                 'pick': sides[0][0] if choice == 'a' else sides[1][0],
@@ -215,7 +228,7 @@ def main():
         return
 
     headlines = fetch_tournament_days()
-    warn_about_failed_updates(headlines)
+    warn_about_unjudged_headlines(headlines)
     shadow_judged = comparable(headlines)
     shadow = front_page(shadow_judged, 'ShadowRank')
     live = front_page(shadow_judged, 'CrossDayRank')
@@ -223,17 +236,25 @@ def main():
         print("The shadow ranker hasn't ranked anything from these days yet.")
         return
 
-    if not args.lists:
-        grade(disagreement_pairs(shadow, live, graded_headlines(load_records())))
-        print_tally()
+    if args.lists:
+        print_lists(shadow, live)
+        return
+    if tournament_running():
+        print(f"{BOLD}The tournament is mid-run{RESET}, so its ranks are stale until it finishes. "
+              "Grade once it's done; --lists shows where things stand now.")
+        return
+    grade(disagreement_pairs(shadow, live, graded_headlines(load_records())))
+    print_tally()
     print_lists(shadow, live)
 
 
-def warn_about_failed_updates(headlines: list):
-    failed = [h for h in headlines if h.get('ShadowFailedUpdates')]
-    if failed:
-        print(f"{BOLD}{len(failed)} headlines from these days were in failed shadow updates.{RESET} "
-              f"See the ShadowRankPipeline executions in Step Functions.\n")
+def warn_about_unjudged_headlines(headlines: list):
+    """Headlines a failed shadow update left unjudged, still waiting or given
+    up on, are missing from both lists."""
+    unjudged = [h for h in headlines if h.get('ShadowFailedBatches') and 'ShadowSeenAt' not in h]
+    if unjudged:
+        print(f"{BOLD}{len(unjudged)} headlines from these days are unjudged after failed shadow "
+              f"updates.{RESET} See the ShadowRankPipeline executions in Step Functions.\n")
 
 
 if __name__ == '__main__':

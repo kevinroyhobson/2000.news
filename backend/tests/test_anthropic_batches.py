@@ -83,8 +83,21 @@ def test_without_sync_fallback_nothing_reruns_and_each_failure_says_why():
     resolved = batches.resolve_batch(client, {"batch_id": "b"}, REQUESTS, sync_fallback=False)
 
     assert resolved["answered"]["text"] == "ok"
-    assert resolved["refused"]["error"] == "refusal (cyber)"
-    assert resolved["errored"] == {"error": "batch result errored"}
+    assert resolved["refused"] == {"error": "refusal (cyber)", "answered": True}
+    assert resolved["errored"] == {"error": "batch result errored", "answered": False}
+    assert streamed == []
+
+
+def test_without_sync_fallback_an_unreadable_batch_raises_so_a_retry_can_read_it():
+    client, streamed = _client(RESULTS)
+
+    def unreadable(batch_id):
+        raise ConnectionError("connection reset")
+
+    client.messages.batches.results = unreadable
+
+    with pytest.raises(ConnectionError):
+        batches.resolve_batch(client, {"batch_id": "b"}, REQUESTS, sync_fallback=False)
     assert streamed == []
 
 

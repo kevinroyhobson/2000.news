@@ -19,7 +19,7 @@ On `SubvertedHeadlines` items:
 
 - `ShadowSeenAt`: when the ranker first judged the headline.
 - `ShadowRank`: the headline's place in the running set, 1 best. Places 1-24 are the shadow front page. Each update removes it from headlines that dropped out of the set, and from ones that aged out on any day up to one past the window. A headline whose day is older than that by the next successful update keeps a stale place, so read places from the last three days only, as `news shadow` does.
-- `ShadowFailedUpdates`: how many updates failed while the headline was new.
+- `ShadowFailedBatches`: the batch of each failed update the headline was new in, counting only updates where the judge answered and the answer was unusable. A set keyed by batch, so a retried run counts its update once.
 
 ## Flow
 
@@ -31,11 +31,11 @@ SubvertedHeadlines INSERT stream -> ShadowRank/trigger.py (takes the shadow_rank
 
 `finalize` releases the lock and starts another update if unjudged headlines remain. Headlines written on demand (`Deferred`) wait for the next update a scheduled fetch starts, same as the tournament.
 
-A pass without a usable ranking (a refusal, a reply that ran out of tokens, unparseable output, a request the batch didn't finish) fails the run without a retry, and nothing is re-bought at full price. There are deliberately no model fallbacks either: a fallback would swap in a different judge and muddy the comparison. The update's new headlines get another try in the next update; after two failed updates the ranker gives up on them, so a pool the judge won't rank can't hold back every update after it. A failed update posts why to the Telegram channel (for example `Shadow ranker failed: refusal (cyber)`), and failures show at the top of `news shadow` too.
+A pass without a usable answer fails the run without a retry, and nothing is re-bought at full price. There are deliberately no model fallbacks either: a fallback would swap in a different judge and muddy the comparison. The update's new headlines get another try in the next update. When the judge answered and the answer was unusable (a refusal, a reply that ran out of tokens, unparseable output), that counts against them, and after two such updates the ranker gives up on them, so a pool the judge won't rank can't hold back every update after it. A request the batch didn't answer (canceled at the three-hour limit, expired, errored) counts nothing, so those headlines retry until they age out. An error reading the batch's results fails Process with that error, and Step Functions retries it, which re-reads the results for free. A failed update posts why to the Telegram channel (for example `Shadow ranker failed: refusal (cyber)`), and failures show at the top of `news shadow` too.
 
 ## Grading it
 
-`Scratch/grade_shadow.py` (`bin/news shadow`) takes each judge's top 24 from the same headlines, the days `/today` ranks from that the shadow has judged, and walks through blind A/B pairs where the two disagree. Each headline is graded once, so the tally counts distinct headlines.
+`Scratch/grade_shadow.py` (`bin/news shadow`) takes each judge's top 24 from the same headlines, the days `/today` ranks from that both judges have seen, and walks through blind A/B pairs where the two disagree. Each headline is graded once, so the tally counts distinct headlines.
 
 ## Settings
 
