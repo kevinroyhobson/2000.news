@@ -31,7 +31,7 @@ SubvertedHeadlines INSERT stream -> ShadowRank/trigger.py (takes the shadow_rank
 
 `finalize` releases the lock and starts another update if unjudged headlines remain. Headlines written on demand (`Deferred`) wait for the next update a scheduled fetch starts, same as the tournament.
 
-A pass without a usable ranking (a refusal, a reply that ran out of tokens, unparseable output, a request the batch didn't finish) fails the run without a retry, and nothing is re-bought at full price. There are deliberately no model fallbacks either: a fallback would swap in a different judge and muddy the comparison. The update's new headlines get another try in the next update; after two failed updates the ranker gives up on them, so a pool the judge won't rank can't hold back every update after it. A failed update posts its error and execution name to the Telegram channel, and failures show at the top of `news shadow` too.
+A pass without a usable ranking (a refusal, a reply that ran out of tokens, unparseable output, a request the batch didn't finish) fails the run without a retry, and nothing is re-bought at full price. There are deliberately no model fallbacks either: a fallback would swap in a different judge and muddy the comparison. The update's new headlines get another try in the next update; after two failed updates the ranker gives up on them, so a pool the judge won't rank can't hold back every update after it. A failed update posts why to the Telegram channel (for example `Shadow ranker failed: refusal (cyber)`), and failures show at the top of `news shadow` too.
 
 ## Grading it
 

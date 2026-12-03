@@ -74,7 +74,14 @@ def extract_text(message) -> str:
     for block in message.content:
         if getattr(block, "type", None) == "text":
             return block.text
-    raise RuntimeError(f"No text block in response (stop_reason={message.stop_reason})")
+    raise RuntimeError(_missing_answer(message))
+
+
+def _missing_answer(message) -> str:
+    if message.stop_reason == "refusal":
+        category = message.stop_details.category if message.stop_details else None
+        return f"refusal ({category or 'no category'})"
+    return f"no text block (stop_reason={message.stop_reason})"
 
 
 def _usage_dict(usage) -> dict:

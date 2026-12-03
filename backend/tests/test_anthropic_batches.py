@@ -2,6 +2,8 @@ import importlib.util
 import pathlib
 import types
 
+import pytest
+
 BACKEND = pathlib.Path(__file__).resolve().parents[1]
 
 
@@ -16,10 +18,13 @@ def _load_batches():
 batches = _load_batches()
 
 
-def _message(text=None, stop_reason="end_turn"):
+def _message(text=None, stop_reason="end_turn", refusal_category=None):
     content = [types.SimpleNamespace(type="text", text=text)] if text else []
     usage = types.SimpleNamespace(input_tokens=10, output_tokens=5)
-    return types.SimpleNamespace(content=content, usage=usage, stop_reason=stop_reason)
+    stop_details = (types.SimpleNamespace(type="refusal", category=refusal_category)
+                    if stop_reason == "refusal" else None)
+    return types.SimpleNamespace(content=content, usage=usage, stop_reason=stop_reason,
+                                 stop_details=stop_details)
 
 
 def _result(custom_id, type, message=None):
@@ -56,7 +61,7 @@ REQUESTS = [{"custom_id": custom_id, "params": {"model": "m"}}
             for custom_id in ("answered", "refused", "errored")]
 RESULTS = [
     _result("answered", "succeeded", _message("ok")),
-    _result("refused", "succeeded", _message(stop_reason="refusal")),
+    _result("refused", "succeeded", _message(stop_reason="refusal", refusal_category="cyber")),
     _result("errored", "errored"),
 ]
 
@@ -78,6 +83,11 @@ def test_without_sync_fallback_nothing_reruns_and_each_failure_says_why():
     resolved = batches.resolve_batch(client, {"batch_id": "b"}, REQUESTS, sync_fallback=False)
 
     assert resolved["answered"]["text"] == "ok"
-    assert "stop_reason=refusal" in resolved["refused"]["error"]
+    assert resolved["refused"]["error"] == "refusal (cyber)"
     assert resolved["errored"] == {"error": "batch result errored"}
     assert streamed == []
+
+
+def test_a_refusal_without_a_category_still_says_refusal():
+    with pytest.raises(RuntimeError, match=r"^refusal \(no category\)$"):
+        batches.extract_text(_message(stop_reason="refusal"))

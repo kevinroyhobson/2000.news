@@ -279,23 +279,20 @@ def _load_alert(sent):
     })
 
 
-def test_a_failed_update_posts_the_lambda_error_to_the_channel(monkeypatch):
+def test_a_refusal_posts_its_category_to_the_channel(monkeypatch):
     sent = []
     alert = _load_alert(sent)
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "@channel")
-    cause = json.dumps({"errorType": "UnusableRanking",
-                        "errorMessage": "pass0 failed: stop_reason=refusal <empty>"})
+    cause = json.dumps({"errorType": "UnusableRanking", "errorMessage": "refusal (cyber)"})
 
-    alert.post_failure({"Error": "UnusableRanking", "Cause": cause}, "update-1a2b3c4d")
+    alert.post_failure({"Error": "UnusableRanking", "Cause": cause})
 
-    assert sent == [("@channel", "<b>Shadow ranker update failed</b>\n"
-                                 "UnusableRanking: pass0 failed: stop_reason=refusal &lt;empty&gt;\n"
-                                 "Execution update-1a2b3c4d")]
+    assert sent == [("@channel", "Shadow ranker failed: refusal (cyber)")]
 
 
-def test_a_plain_text_cause_is_posted_as_is():
+def test_any_other_failure_is_named_by_its_error_type():
     alert = _load_alert([])
 
-    message = alert.failure_message({"Error": "States.Runtime", "Cause": "bad path $.batch"}, "")
+    message = alert.failure_message({"Error": "Sandbox.Timedout", "Cause": "Task timed out"})
 
-    assert message.splitlines()[1:] == ["States.Runtime: bad path $.batch"]
+    assert message == "Shadow ranker failed: Sandbox.Timedout"

@@ -97,7 +97,7 @@ def handler(event, context):
         if action == "finalize":
             return finalize(state)
         if action == "abort":
-            return abort(state, event.get("execution", ""))
+            return abort(state)
         raise ValueError(f"Unknown action: {action}")
     finally:
         langfuse.flush()
@@ -170,14 +170,14 @@ def finalize(state: dict) -> dict:
     return {**state, "rerun": True}
 
 
-def abort(state: dict, execution: str) -> dict:
+def abort(state: dict) -> dict:
     """Catch-path cleanup: release the lock so the next stream event can
     start a fresh run immediately, then post the failure to the channel."""
     lock_token = state.get("lock_token")
     if lock_token:
         pipeline_lock.release(pipeline_lock.SHADOW_RANK, lock_token)
         print(f"Released shadow rank lock after pipeline failure: {state.get('error', {})}")
-    alert.post_failure(state.get("error") or {}, execution)
+    alert.post_failure(state.get("error") or {})
     return state
 
 
@@ -197,12 +197,16 @@ def _requests(pools: dict) -> list:
 def _judged(request: dict, pool: ranking.Pool, result: dict) -> ranking.Picks:
     custom_id = request["custom_id"]
     if "error" in result:
-        raise ranking.UnusableRanking(f"{custom_id} failed: {result['error']}")
+        raise ranking.UnusableRanking(result["error"])
     _log_generation(request["params"], result, metadata={
         "pass": custom_id, "via": result["via"],
         "headlines": pool.headline_count, "groups": pool.group_count,
     })
-    picks = ranking.parse_picks(result["text"], pool)
+    try:
+        picks = ranking.parse_picks(result["text"], pool)
+    except ranking.UnusableRanking:
+        print(f"[shadow-rank] {custom_id} reply: {result['text'][:300]!r}")
+        raise
     print(f"[shadow-rank] {custom_id} via {result['via']}: {pool.headline_count} headlines "
           f"in {pool.group_count} groups -> {len(picks.top)} ranked + {len(picks.rest)} kept, "
           f"usage {result['usage']}")

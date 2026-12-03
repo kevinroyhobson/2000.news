@@ -269,8 +269,7 @@
         "FunctionName": "${ShadowRankPipelineFunctionArn}",
         "Payload": {
           "action": "abort",
-          "state.$": "$",
-          "execution.$": "$$.Execution.Name"
+          "state.$": "$"
         }
       },
       "Retry": [

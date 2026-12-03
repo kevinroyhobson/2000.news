@@ -210,7 +210,7 @@ def parse_picks(reply_text: str, pool: Pool) -> Picks:
     repeats and second versions of an angle are ignored."""
     reply = parse_json_response(reply_text)
     if not isinstance(reply, dict) or not isinstance(reply.get("top"), list):
-        raise UnusableRanking(f"No ranking in reply: {reply_text[:300]!r}")
+        raise UnusableRanking("no ranking in reply")
     rest_labels = reply.get("rest") if isinstance(reply.get("rest"), list) else []
 
     picked_groups = set()
@@ -227,7 +227,7 @@ def parse_picks(reply_text: str, pool: Pool) -> Picks:
 
     picks = Picks(top=resolve(reply["top"]), rest=resolve(rest_labels))
     if not picks.top:
-        raise UnusableRanking(f"No usable ids in ranking: {reply_text[:300]!r}")
+        raise UnusableRanking("no usable ids in ranking")
     ignored = len(reply["top"]) + len(rest_labels) - len(picks.top) - len(picks.rest)
     if ignored:
         print(f"[shadow] Ignored {ignored} unknown, repeated or same-angle picks")
