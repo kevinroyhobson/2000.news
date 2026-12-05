@@ -42,7 +42,7 @@ A judge without a usable answer is dropped from its round, and the round goes on
 
 ## Grading it
 
-`Scratch/grade_shadow.py` (`bin/news shadow`) takes each ranker's top 24 from the same headlines, the days `/today` ranks from that both have seen, and walks through blind A/B pairs where the two disagree. Each grade is tagged with the shadow ranker version, and the tally counts the current version's grades with earlier versions listed under it, so a change to the panel or final starts a fresh read. Within a version each headline is graded once, so the tally counts distinct headlines.
+`Scratch/grade_shadow.py` (`bin/news shadow`) takes each ranker's top 24 from the same headlines, the days `/today` ranks from that both have seen, and walks through blind A/B pairs where the two disagree. It waits while either ranker is mid-update, because the shadow's top places are stale between its panel and its final round. Each grade is tagged with the shadow ranker version, and the tally counts the current version's grades with earlier versions listed under it, so a change to the panel or final starts a fresh read. Within a version each headline is graded once, so the tally counts distinct headlines.
 
 ## Settings
 

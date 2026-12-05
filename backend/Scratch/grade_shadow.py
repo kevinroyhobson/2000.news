@@ -4,9 +4,10 @@ Blind A/B grading of the shadow ranker against the tournament.
 
 Takes each judge's top 24 from the same headlines: the days /today ranks
 from, limited to headlines both the tournament and the shadow have judged.
-Grading waits while the tournament is mid-run, because its ranks are stale
-until its cross-day pass finishes. The shadow's order is
-ShadowRank, the tournament's is CrossDayRank (the judge's own order, before
+Grading waits while either ranker is mid-run: the tournament's ranks are
+stale until its cross-day pass finishes, and the shadow's top places are
+stale until its final round does. The shadow's order is ShadowRank, the
+tournament's is CrossDayRank (the judge's own order, before
 curation grades reorder /today). Headlines both picked are set aside, and
 the rest pair up in order: the shadow's best pick the tournament left out
 against the tournament's best pick the shadow left out, and so on down. You
@@ -61,9 +62,9 @@ def headlines_table():
     return boto3.resource('dynamodb', region_name='us-east-2').Table('SubvertedHeadlines')
 
 
-def tournament_running() -> bool:
+def is_running(lock_name: str) -> bool:
     lock = headlines_table().get_item(
-        Key={'YearMonthDay': 'META', 'HeadlineId': 'tournament_lock'}).get('Item')
+        Key={'YearMonthDay': 'META', 'HeadlineId': lock_name}).get('Item')
     return lock is not None and int(lock['ExpiresAt']) >= time.time()
 
 
@@ -259,11 +260,13 @@ def main():
         return
 
     # Checked before the read, because a run that starts after this check
-    # can't write CrossDayRank until its batches come back.
-    if not args.lists and tournament_running():
-        print(f"{BOLD}The tournament is mid-run{RESET}, so its ranks are stale until it finishes. "
-              "Grade once it's done; --lists shows where things stand now.")
-        return
+    # can't write its ranks until its batches come back.
+    for lock_name, ranker in [('tournament_lock', 'The tournament'),
+                              ('shadow_rank_lock', 'The shadow ranker')]:
+        if not args.lists and is_running(lock_name):
+            print(f"{BOLD}{ranker} is mid-run{RESET}, so its ranks are stale until it finishes. "
+                  "Grade once it's done; --lists shows where things stand now.")
+            return
 
     headlines = fetch_tournament_days()
     warn_about_unjudged_headlines(headlines)
