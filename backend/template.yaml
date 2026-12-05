@@ -304,8 +304,9 @@ Resources:
         - LambdaInvokePolicy:
             FunctionName: !Ref TournamentPipelineFunction
 
-  # Shadow ranker, an experiment beside the tournament: Fable ranks the last
-  # 72 hours of headlines into a running set written to ShadowRank, for blind
+  # Shadow ranker, an experiment beside the tournament: a panel of Fable and
+  # Opus judges ranks the last 72 hours of headlines into a running set
+  # written to ShadowRank, and a final round orders its top 10, for blind
   # grading against the tournament (Scratch/grade_shadow.py). Nothing on the
   # site reads ShadowRank. The trigger is this stream's second reader, the
   # most a DynamoDB stream shard supports without throttling.
@@ -337,8 +338,9 @@ Resources:
         - StepFunctionsExecutionPolicy:
             StateMachineName: !GetAtt ShadowRankPipeline.Name
 
-  # Step Functions task handler for the shadow ranker: both judge passes go
-  # out as one Anthropic batch, with no full-price fallback.
+  # Step Functions task handler for the shadow ranker: each round's judges go
+  # out as one Anthropic batch, with no full-price fallback. Changing the
+  # panel or final judges changes the ranker version grading tallies by.
   ShadowRankPipelineFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -348,9 +350,9 @@ Resources:
       Timeout: 900
       Environment:
         Variables:
-          SHADOW_RANK_MODEL: claude-fable-5-2
+          SHADOW_RANK_PANEL: claude-fable-5-2,claude-fable-5-2,claude-opus-5-5
+          SHADOW_RANK_FINAL_JUDGES: claude-fable-5-2,claude-opus-5-5
           SHADOW_RANK_EFFORT: "high"
-          SHADOW_RANK_PASSES: "2"
           TELEGRAM_CHAT_ID: "@twothousanddotnews"
           # Composed from the fixed state machine name for the same reason as
           # TOURNAMENT_STATE_MACHINE_ARN: a !Ref would be circular.

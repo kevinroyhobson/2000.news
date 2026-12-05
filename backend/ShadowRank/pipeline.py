@@ -4,20 +4,26 @@ state machine. It runs beside the tournament as an experiment, ranking the
 last 72 hours of headlines into a running set (see ranking.py) that nothing
 on the site reads:
 
-    load -> submit -> poll -> process -> finalize   (release lock / self-restart)
+    load -> submit -> poll -> process                (panel: merge, write the running set)
+         -> submit_final -> poll -> process_final    (final: order the front page)
+         -> finalize                                 (release lock / self-restart)
 
-Every judge pass of an update goes out in one Anthropic message batch, with
-no full-price fallback: a pass without a usable answer fails the update, and
-its headlines wait for the next one. Every task receives
-{"action": ..., "state": {...}} and returns the updated state.
-State carries headline references grouped by angle and one shuffle seed per
-pass, so process rebuilds exactly the requests submit sent; headline text is
-re-read from DynamoDB rather than carried in state:
+Each round goes out as one Anthropic message batch, with no full-price
+fallback and no fallback model. A round goes on with the judges that gave a
+usable answer and logs the ones that didn't; a round where no judge did fails
+the update, and its new headlines wait for the next one. Every task receives
+{"action": ..., "state": {...}} and returns the updated state. State carries
+headline references and one model and shuffle seed per judge, so each process
+step rebuilds exactly the requests its submit sent; headline text is re-read
+from DynamoDB rather than carried in state:
 
     {
-      "lock_token": "...", "phase": "rank"|"skip",
+      "lock_token": "...", "phase": "rank"|"final"|"skip",
       "groups": [[{"day": "20261203", "id": "1a2b3c4d"}, ...], ...],
-      "seeds": [123, 456],
+      "passes": [{"model": "claude-fable-5-2", "seed": 123}, ...],
+      "running_set": [{"day": ..., "id": ...}, ...],
+      "finalists": [{"day": ..., "id": ...}, ...],
+      "final_judges": [{"model": "claude-opus-5-5", "seed": 456}, ...],
       "batch": {batch_id, status, polls, timed_out}
     }
 
@@ -27,9 +33,12 @@ Headline attributes it writes:
   are the shadow front page. Removed once a headline drops out, or ages out
   while its day is still among the partitions read; older places can be stale.
 - ShadowFailedBatches: the batches of failed updates the headline was new in,
-  counting only failures where the judge answered and the answer was
-  unusable. At ranking.MAX_FAILED_UPDATES the ranker gives up on it. A set
-  keyed by batch, so a retried Process counts its update once.
+  counting only failures where a judge answered and the answer was unusable.
+  At ranking.MAX_FAILED_UPDATES the ranker gives up on it. A set keyed by
+  batch, so a retried Process counts its update once.
+
+It also keeps the META item shadow_rank_version, naming the panel and final
+judges behind the current places, so grading can tell rankers apart.
 """
 
 import datetime
@@ -57,9 +66,18 @@ os.environ.setdefault("LANGFUSE_SECRET_KEY", get_secret("LANGFUSE_SECRET_KEY"))
 os.environ.setdefault("LANGFUSE_HOST", "https://us.cloud.langfuse.com")
 langfuse = get_client()
 
-MODEL = os.getenv("SHADOW_RANK_MODEL", "claude-fable-5-2")
+
+def _models(setting: str) -> list:
+    return [model.strip() for model in setting.split(",") if model.strip()]
+
+
+PANEL = _models(os.getenv("SHADOW_RANK_PANEL",
+                          "claude-fable-5-2,claude-fable-5-2,claude-opus-5-5"))
+FINAL_JUDGES = _models(os.getenv("SHADOW_RANK_FINAL_JUDGES",
+                                 "claude-fable-5-2,claude-opus-5-5"))
 EFFORT = os.getenv("SHADOW_RANK_EFFORT", "high")
-PASSES = int(os.getenv("SHADOW_RANK_PASSES", "2"))
+
+VERSION_KEY = {"YearMonthDay": "META", "HeadlineId": "shadow_rank_version"}
 
 # The tournament judges by the same criteria and exemplars, so the two
 # rankings differ in how they rank, not in what they look for.
@@ -71,9 +89,8 @@ _PARTITIONS_READ = ranking.WINDOW_HOURS // 24 + 2
 
 
 class UnansweredPass(Exception):
-    """The batch never answered a judge pass: canceled, expired, errored or
-    missing. That says nothing about the pool, so the update fails without a
-    strike and its headlines retry in the next one."""
+    """The batch never answered a judge: canceled, expired, errored or
+    missing. That says nothing about the pool, so it counts no strike."""
 
 _anthropic_client = None
 
@@ -102,6 +119,10 @@ def handler(event, context):
             return check_batch_state(get_anthropic_client(), state)
         if action == "process":
             return process(state)
+        if action == "submit_final":
+            return submit_final(state)
+        if action == "process_final":
+            return process_final(state)
         if action == "finalize":
             return finalize(state)
         if action == "abort":
@@ -124,35 +145,58 @@ def load(state: dict) -> dict:
     return {
         **state,
         "phase": "rank",
-        "groups": [[{"day": h["day"], "id": h["id"]} for h in group] for group in groups],
-        "seeds": [random.randrange(2 ** 32) for _ in range(PASSES)],
+        "groups": [_refs(group) for group in groups],
+        "passes": _seeded(PANEL),
     }
 
 
 def submit(state: dict) -> dict:
-    requests = _requests(_pools(state))
+    requests = [request for request, _ in _panel(state)]
     return {**state, "batch": submit_batch(get_anthropic_client(), requests)}
 
 
 def process(state: dict) -> dict:
-    pools = _pools(state)
-    requests = _requests(pools)
-    results = resolve_batch(get_anthropic_client(), state["batch"], requests,
-                            sync_fallback=False)
-    passes, failures = [], []
-    for request in requests:
-        custom_id = request["custom_id"]
-        try:
-            passes.append(_judged(request, pools[custom_id], results[custom_id]))
-        except (ranking.UnusableRanking, UnansweredPass) as failure:
-            failures.append(failure)
-    if failures:
+    """Merge the panel's picks into the next running set, write it, and name
+    the finalists for the final round."""
+    panel = _panel(state)
+    passes, failures = _answers(state["batch"], panel, ranking.parse_picks)
+    if not passes:
         _fail_update(state, failures)
+    _log_missing_judges("panel", failures, answered=len(passes), asked=len(panel))
 
     running_set = ranking.merge(passes)
     _write_running_set(state["groups"], running_set)
-    print(f"Running set: {len(running_set)} headlines")
-    return {**state, "running_set_size": len(running_set)}
+    _record_version()
+    finalists = ranking.finalists(passes, running_set)
+    print(f"Running set: {len(running_set)} headlines, {len(finalists)} finalists")
+    return {
+        **state,
+        "running_set": _refs_of(running_set),
+        "finalists": _refs_of(finalists),
+        "final_count": len(finalists),
+        "final_judges": _seeded(FINAL_JUDGES),
+    }
+
+
+def submit_final(state: dict) -> dict:
+    requests = [request for request, _ in _final(state)]
+    return {**state, "phase": "final", "batch": submit_batch(get_anthropic_client(), requests)}
+
+
+def process_final(state: dict) -> dict:
+    """Put the final's leaders at the top of the running set. The running set
+    is already written, so a final that fails leaves it in merged order."""
+    final = _final(state)
+    rankings, failures = _answers(state["batch"], final, ranking.parse_final)
+    if not rankings:
+        raise _most_telling(failures)
+    _log_missing_judges("final", failures, answered=len(rankings), asked=len(final))
+
+    running_set = _keys(state["running_set"])
+    order = ranking.front_page_order(rankings, running_set)
+    _write_new_places(running_set, order)
+    print(f"Front page leaders: {[key[1] for key in order[:ranking.FINAL_COUNT]]}")
+    return state
 
 
 def finalize(state: dict) -> dict:
@@ -192,38 +236,65 @@ def abort(state: dict) -> dict:
     return state
 
 
-def _pools(state: dict) -> dict:
-    """Each judge pass's pool, keyed by custom_id, rebuilt from state."""
+def _seeded(models: list) -> list:
+    return [{"model": model, "seed": random.randrange(2 ** 32)} for model in models]
+
+
+def _panel(state: dict) -> list:
+    """Each panel judge's (request, pool), rebuilt from state."""
     groups = _with_text(state["groups"])
-    return {f"pass{i}": ranking.build_pool(groups, seed)
-            for i, seed in enumerate(state["seeds"])}
+    panel = []
+    for n, judge in enumerate(state["passes"]):
+        pool = ranking.build_pool(groups, judge["seed"])
+        request = ranking.judge_request(f"pass{n}", pool, system_prompt=SYSTEM_PROMPT,
+                                        model=judge["model"], effort=EFFORT)
+        panel.append((request, pool))
+    return panel
 
 
-def _requests(pools: dict) -> list:
-    return [ranking.judge_request(custom_id, pool, system_prompt=SYSTEM_PROMPT,
-                                  model=MODEL, effort=EFFORT)
-            for custom_id, pool in pools.items()]
+def _final(state: dict) -> list:
+    """Each final judge's (request, pool), rebuilt from state."""
+    [finalists] = _with_text([state["finalists"]])
+    final = []
+    for n, judge in enumerate(state["final_judges"]):
+        pool = ranking.build_final_pool(finalists, judge["seed"])
+        request = ranking.final_request(f"final{n}", pool, system_prompt=SYSTEM_PROMPT,
+                                        model=judge["model"], effort=EFFORT)
+        final.append((request, pool))
+    return final
 
 
-def _judged(request: dict, pool: ranking.Pool, result: dict) -> ranking.Picks:
+def _answers(batch: dict, judges: list, parse) -> tuple:
+    """Each judge's parsed answer, and the failures of those without one."""
+    requests = [request for request, _ in judges]
+    results = resolve_batch(get_anthropic_client(), batch, requests, sync_fallback=False)
+    answers, failures = [], []
+    for request, pool in judges:
+        try:
+            answers.append(_judged(request, pool, results[request["custom_id"]], parse))
+        except (ranking.UnusableRanking, UnansweredPass) as failure:
+            failures.append(failure)
+    return answers, failures
+
+
+def _judged(request: dict, pool, result: dict, parse):
     custom_id = request["custom_id"]
+    model = request["params"]["model"]
     if "error" in result:
-        if result["answered"]:
-            raise ranking.UnusableRanking(result["error"])
-        raise UnansweredPass(result["error"])
+        failure = ranking.UnusableRanking if result["answered"] else UnansweredPass
+        raise failure(f"{custom_id} ({model}): {result['error']}")
     _log_generation(request["params"], result, metadata={
-        "pass": custom_id, "via": result["via"],
-        "headlines": pool.headline_count, "groups": pool.group_count,
+        "pass": custom_id, "model": model, "via": result["via"],
+        "headlines": len(pool.labels),
     })
     try:
-        picks = ranking.parse_picks(result["text"], pool)
-    except ranking.UnusableRanking:
+        answer = parse(result["text"], pool)
+    except ranking.UnusableRanking as failure:
         print(f"[shadow-rank] {custom_id} reply: {result['text'][:300]!r}")
-        raise
-    print(f"[shadow-rank] {custom_id} via {result['via']}: {pool.headline_count} headlines "
-          f"in {pool.group_count} groups -> {len(picks.top)} ranked + {len(picks.rest)} kept, "
-          f"usage {result['usage']}")
-    return picks
+        raise ranking.UnusableRanking(f"{custom_id} ({model}): {failure}") from failure
+    print(f"[shadow-rank] {custom_id} ({model}) via {result['via']}: "
+          f"{len(pool.labels)} headlines, usage {result['usage']}")
+    return answer
 
 
 @observe(as_type="generation")
@@ -237,21 +308,32 @@ def _log_generation(params: dict, result: dict, metadata: dict):
     )
 
 
-def _fail_update(state: dict, failures: list):
-    """Raise the update's most telling failure. A pass that answered unusably
-    says something about the pool, so it strikes the new headlines and is the
-    one raised, whichever pass it was."""
+def _log_missing_judges(round_name: str, failures: list, *, answered: int, asked: int):
+    if failures:
+        print(f"[shadow-rank] {round_name} went on with {answered} of {asked} judges; "
+              f"missing: {'; '.join(str(failure) for failure in failures)}")
+
+
+def _most_telling(failures: list) -> Exception:
+    """A judge that answered unusably says something about the pool, so it
+    is the failure to raise, whichever judge it was."""
     unusable = [f for f in failures if isinstance(f, ranking.UnusableRanking)]
-    if unusable:
+    return (unusable or failures)[0]
+
+
+def _fail_update(state: dict, failures: list):
+    """No panel judge gave a usable answer. One that answered unusably
+    strikes the new headlines, because a pool the judges won't rank fails the
+    same way every time."""
+    failure = _most_telling(failures)
+    if isinstance(failure, ranking.UnusableRanking):
         _record_failed_update(state["groups"], state["batch"]["batch_id"])
-        raise unusable[0]
-    raise failures[0]
+    raise failure
 
 
 def _record_failed_update(groups: list, batch_id: str):
     """Strike the update's new headlines once for this batch. At
-    ranking.MAX_FAILED_UPDATES strikes the ranker gives up on them, because a
-    pool the judge won't rank fails the same way every time."""
+    ranking.MAX_FAILED_UPDATES strikes the ranker gives up on them."""
     contender_keys = {(ref["day"], ref["id"]) for group in groups for ref in group}
     new_keys = [(h["day"], h["id"]) for h in ranking.unjudged(_recent_headlines())
                 if (h["day"], h["id"]) in contender_keys]
@@ -278,6 +360,17 @@ def _write_running_set(groups: list, running_set: list):
     print(f"Wrote {len(contender_keys)} judgments, cleared {len(aged_out)} aged-out places")
 
 
+def _write_new_places(running_set: list, order: list):
+    """Rewrite ShadowRank where the final moved a headline."""
+    merged_place = {key: place for place, key in enumerate(running_set, start=1)}
+    moved = [(key, place) for place, key in enumerate(order, start=1)
+             if merged_place[key] != place]
+    for key, place in moved:
+        _update_existing(key, UpdateExpression="SET ShadowRank = :place",
+                         ExpressionAttributeValues={":place": place})
+    print(f"Final moved {len(moved)} headlines")
+
+
 def _record_judgment(key: tuple, place, seen_at: str):
     seen = "SET ShadowSeenAt = if_not_exists(ShadowSeenAt, :seen)"
     if place is None:
@@ -286,6 +379,14 @@ def _record_judgment(key: tuple, place, seen_at: str):
     else:
         _update_existing(key, UpdateExpression=f"{seen}, ShadowRank = :place",
                          ExpressionAttributeValues={":seen": seen_at, ":place": place})
+
+
+def _record_version():
+    _headlines_table.put_item(Item={
+        **VERSION_KEY,
+        "Version": ranking.ranker_version(PANEL, FINAL_JUDGES),
+        "UpdatedAt": _utc_now().isoformat(),
+    })
 
 
 def _update_existing(key: tuple, **update):
@@ -300,6 +401,18 @@ def _update_existing(key: tuple, **update):
         )
     except _headlines_table.meta.client.exceptions.ConditionalCheckFailedException:
         print(f"[shadow-rank] Headline {key} vanished mid-run — not updated")
+
+
+def _refs(headlines: list) -> list:
+    return [{"day": h["day"], "id": h["id"]} for h in headlines]
+
+
+def _refs_of(keys: list) -> list:
+    return [{"day": day, "id": headline_id} for day, headline_id in keys]
+
+
+def _keys(refs: list) -> list:
+    return [(ref["day"], ref["id"]) for ref in refs]
 
 
 def _with_text(group_refs: list) -> list:

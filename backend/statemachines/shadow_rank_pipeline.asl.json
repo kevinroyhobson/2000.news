@@ -1,5 +1,5 @@
 {
-  "Comment": "Shadow ranker: load the running set and new headlines -> one Anthropic Message Batch holding every judge pass -> merge the passes and write ShadowRank. The poll loop gives the batch ~3h (90 polls x 120s) before marking it timed_out; process then cancels it and reads what finished. Nothing re-runs at full price: a pass without a usable ranking (UnusableRanking) or without an answer (UnansweredPass) fails the run without a retry, and its new headlines wait for the next update. Every task Catch routes through ReleaseLockOnError, which frees the shadow rank lock and posts the failure to the Telegram channel.",
+  "Comment": "Shadow ranker: load the running set and new headlines -> one Anthropic Message Batch holding every panel judge -> merge their picks and write ShadowRank -> one batch holding every final judge -> put the final's leaders at the top of the running set. Both rounds share the poll loop, which gives a batch ~3h (90 polls x 120s) before marking it timed_out; the process step then cancels it and reads what finished. Nothing re-runs at full price: a round goes on with the judges that answered, and one where no judge gave a usable ranking (UnusableRanking) or any answer (UnansweredPass) fails the run without a retry. Every task Catch routes through ReleaseLockOnError, which frees the shadow rank lock and posts the failure to the Telegram channel.",
   "StartAt": "Load",
   "States": {
     "Load": {
@@ -153,7 +153,7 @@
         {
           "Variable": "$.batch.status",
           "StringEquals": "ended",
-          "Next": "Process"
+          "Next": "RouteResults"
         },
         {
           "Variable": "$.batch.polls",
@@ -167,7 +167,18 @@
       "Type": "Pass",
       "Result": true,
       "ResultPath": "$.batch.timed_out",
-      "Next": "Process"
+      "Next": "RouteResults"
+    },
+    "RouteResults": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.phase",
+          "StringEquals": "final",
+          "Next": "ProcessFinal"
+        }
+      ],
+      "Default": "Process"
     },
     "Process": {
       "Type": "Task",
@@ -177,6 +188,110 @@
         "FunctionName": "${ShadowRankPipelineFunctionArn}",
         "Payload": {
           "action": "process",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "UnusableRanking",
+            "UnansweredPass"
+          ],
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnError"
+        }
+      ],
+      "Next": "RouteFinal"
+    },
+    "RouteFinal": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.final_count",
+          "NumericGreaterThan": 0,
+          "Next": "SubmitFinal"
+        }
+      ],
+      "Default": "Finalize"
+    },
+    "SubmitFinal": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "submit_final",
+          "state.$": "$"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseLockOnError"
+        }
+      ],
+      "Next": "WaitForBatch"
+    },
+    "ProcessFinal": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ShadowRankPipelineFunctionArn}",
+        "Payload": {
+          "action": "process_final",
           "state.$": "$"
         }
       },

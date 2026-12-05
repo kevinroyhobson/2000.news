@@ -305,3 +305,191 @@ def test_any_other_failure_is_named_by_its_error_type():
     message = alert.failure_message({"Error": "Sandbox.Timedout", "Cause": "Task timed out"})
 
     assert message == "Shadow ranker failed: Sandbox.Timedout"
+
+
+# --- the panel and the final ----------------------------------------------
+
+def test_a_headline_only_one_of_three_judges_keeps_stays_in_the_running_set():
+    fable = ranking.Picks(top=[_entry(0, "a"), _entry(1, "b")], rest=[])
+    other_fable = ranking.Picks(top=[_entry(1, "b"), _entry(0, "a")], rest=[])
+    opus = ranking.Picks(top=[_entry(2, "alfred")], rest=[])
+
+    merged = ranking.merge([fable, other_fable, opus])
+
+    assert [key[1] for key in merged] == ["a", "b", "alfred"]
+
+
+def test_finalists_are_what_any_judge_ranked_in_its_top_in_running_set_order():
+    fable = ranking.Picks(top=[_entry(0, "a")], rest=[_entry(1, "kept")])
+    opus = ranking.Picks(top=[_entry(2, "alfred")], rest=[_entry(0, "a")])
+    running_set = [("20261203", id) for id in ["a", "kept", "alfred"]]
+
+    finalists = ranking.finalists([fable, opus], running_set)
+
+    assert [key[1] for key in finalists] == ["a", "alfred"]
+
+
+def test_a_seed_rebuilds_the_same_final_pool():
+    headlines = [_headline(f"h{n}") for n in range(12)]
+
+    assert ranking.build_final_pool(headlines, 3) == ranking.build_final_pool(headlines, 3)
+    assert ranking.build_final_pool(headlines, 3).text != ranking.build_final_pool(headlines, 4).text
+
+
+def test_the_final_asks_for_the_top_ten_or_every_finalist_if_fewer():
+    many = ranking.build_final_pool([_headline(f"h{n}") for n in range(40)], 1)
+    few = ranking.build_final_pool([_headline(f"h{n}") for n in range(6)], 1)
+
+    assert "Choose the 10 best and rank them" in ranking.final_prompt(many)
+    assert "Choose the 6 best and rank them" in ranking.final_prompt(few)
+
+
+def test_parse_final_maps_labels_and_drops_unknown_repeated_and_extra_ids(monkeypatch):
+    monkeypatch.setattr(ranking, "FINAL_COUNT", 2)
+    pool = ranking.build_final_pool([_headline(id) for id in ["a", "b", "c"]], 1)
+    label = {key[1]: name for name, key in pool.labels.items()}
+    reply = json.dumps({"top": [label["b"], "f99", label["b"], label["a"], label["c"]]})
+
+    assert [key[1] for key in ranking.parse_final(reply, pool)] == ["b", "a"]
+    with pytest.raises(ranking.UnusableRanking):
+        ranking.parse_final("Sorry, no.", pool)
+
+
+def test_the_finals_leaders_head_the_front_page_and_the_rest_keep_merged_order(monkeypatch):
+    monkeypatch.setattr(ranking, "FINAL_COUNT", 2)
+    running_set = [("20261203", id) for id in ["a", "b", "c", "d", "e"]]
+    fable = [("20261203", "d"), ("20261203", "b")]
+    opus = [("20261203", "d"), ("20261203", "e")]
+
+    order = ranking.front_page_order([fable, opus], running_set)
+
+    assert [key[1] for key in order] == ["d", "b", "a", "c", "e"]
+
+
+def test_the_version_names_each_judge():
+    version = ranking.ranker_version(["claude-fable-5-2", "claude-fable-5-2", "claude-opus-5-5"],
+                                     ["claude-fable-5-2", "claude-opus-5-5"])
+
+    assert version == "panel fable-5-2 x2, opus-5-5; final fable-5-2, opus-5-5"
+
+
+# --- the pipeline going on without a judge --------------------------------
+
+class _ConditionFailed(Exception):
+    pass
+
+
+def _load_pipeline():
+    table = types.SimpleNamespace(
+        get_item=lambda **kwargs: {}, put_item=lambda **kwargs: None,
+        update_item=lambda **kwargs: None, query=lambda **kwargs: {"Items": []},
+        meta=types.SimpleNamespace(client=types.SimpleNamespace(
+            exceptions=types.SimpleNamespace(ConditionalCheckFailedException=_ConditionFailed))))
+    boto3 = _stub_module("boto3", resource=lambda *args: types.SimpleNamespace(Table=lambda name: table),
+                         client=lambda *args: None)
+    conditions = _stub_module("boto3.dynamodb.conditions", Key=lambda name: None)
+    langfuse = _stub_module("langfuse", observe=lambda **kwargs: (lambda fn: fn),
+                            get_client=lambda: types.SimpleNamespace(
+                                flush=lambda: None, update_current_generation=lambda **kwargs: None))
+    lib = {
+        "pipeline_lock": _stub_module("lib.pipeline_lock"),
+        "anthropic_batches": _stub_module("lib.anthropic_batches", check_batch_state=None,
+                                          resolve_batch=None, submit_batch=None),
+        "judging": _stub_module("lib.judging", JUDGING_CRITERIA="criteria",
+                                load_exemplars_appendix=lambda table: ""),
+        "ssm_secrets": _stub_module("lib.ssm_secrets", get_secret=lambda name: "secret"),
+    }
+    shadow = {"alert": _stub_module("ShadowRank.alert"), "ranking": ranking}
+    return _load("shadow_pipeline_module", "ShadowRank/pipeline.py", {
+        "anthropic": _stub_module("anthropic"),
+        "boto3": boto3,
+        "boto3.dynamodb": _stub_module("boto3.dynamodb"),
+        "boto3.dynamodb.conditions": conditions,
+        "langfuse": langfuse,
+        "lib": _stub_module("lib", **lib),
+        **{f"lib.{name}": module for name, module in lib.items()},
+        "ShadowRank": _stub_module("ShadowRank", **shadow),
+        **{f"ShadowRank.{name}": module for name, module in shadow.items()},
+    })
+
+
+def _answer(text):
+    return {"text": text, "usage": {}, "via": "batch"}
+
+
+def _refusal():
+    return {"error": "refusal (general_harms)", "answered": True}
+
+
+def _panel_state(pipeline, monkeypatch, headlines):
+    monkeypatch.setattr(pipeline, "_recent_headlines", lambda: headlines)
+    monkeypatch.setattr(pipeline, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(pipeline, "get_anthropic_client", lambda: None)
+    groups = ranking.group_by_angle(headlines)
+    return {"groups": [[{"day": h["day"], "id": h["id"]} for h in group] for group in groups],
+            "passes": [{"model": "claude-fable-5-2", "seed": 1},
+                       {"model": "claude-fable-5-2", "seed": 2},
+                       {"model": "claude-opus-5-5", "seed": 3}],
+            "batch": {"batch_id": "batch1"}}
+
+
+def _pick(pool, *ids):
+    label = {key[1]: name for name, (_, key) in pool.labels.items()}
+    return json.dumps({"top": [label[id] for id in ids], "rest": []})
+
+
+def test_the_panel_goes_on_with_the_judges_that_answered(monkeypatch):
+    pipeline = _load_pipeline()
+    headlines = [_headline(id, angle=id) for id in ["a", "b", "c"]]
+    state = _panel_state(pipeline, monkeypatch, headlines)
+    pools = [pool for _, pool in pipeline._panel(state)]
+    replies = {"pass0": _answer(_pick(pools[0], "a", "b")),
+               "pass1": _answer(_pick(pools[1], "b", "a")),
+               "pass2": _refusal()}
+    written, struck = [], []
+    monkeypatch.setattr(pipeline, "resolve_batch", lambda *args, **kwargs: replies)
+    monkeypatch.setattr(pipeline, "_write_running_set", lambda groups, running_set: written.append(running_set))
+    monkeypatch.setattr(pipeline, "_record_version", lambda: None)
+    monkeypatch.setattr(pipeline, "_record_failed_update", lambda *args: struck.append(args))
+
+    result = pipeline.process(state)
+
+    assert [key[1] for key in written[0]] == ["a", "b"]
+    assert [ref["id"] for ref in result["finalists"]] == ["a", "b"]
+    assert result["final_count"] == 2 and len(result["final_judges"]) == 2
+    assert struck == []
+
+
+def test_a_panel_without_one_usable_answer_fails_and_strikes_the_new_headlines(monkeypatch):
+    pipeline = _load_pipeline()
+    state = _panel_state(pipeline, monkeypatch, [_headline("a")])
+    struck = []
+    monkeypatch.setattr(pipeline, "resolve_batch",
+                        lambda *args, **kwargs: {f"pass{n}": _refusal() for n in range(3)})
+    monkeypatch.setattr(pipeline, "_record_failed_update", lambda *args: struck.append(args))
+
+    with pytest.raises(ranking.UnusableRanking, match="refusal"):
+        pipeline.process(state)
+    assert struck == [(state["groups"], "batch1")]
+
+
+def test_the_final_reorders_the_front_page_with_the_judges_that_answered(monkeypatch):
+    pipeline = _load_pipeline()
+    headlines = [_headline(id, angle=id) for id in ["a", "b", "c"]]
+    _panel_state(pipeline, monkeypatch, headlines)
+    refs = [{"day": h["day"], "id": h["id"]} for h in headlines]
+    state = {"running_set": refs, "finalists": refs[1:], "batch": {"batch_id": "final"},
+             "final_judges": [{"model": "claude-fable-5-2", "seed": 1},
+                              {"model": "claude-opus-5-5", "seed": 2}]}
+    [(_, pool), _] = pipeline._final(state)
+    label = {key[1]: name for name, key in pool.labels.items()}
+    replies = {"final0": _answer(json.dumps({"top": [label["c"], label["b"]]})),
+               "final1": {"error": "batch result expired", "answered": False}}
+    moved = []
+    monkeypatch.setattr(pipeline, "resolve_batch", lambda *args, **kwargs: replies)
+    monkeypatch.setattr(pipeline, "_update_existing",
+                        lambda key, **update: moved.append((key[1], update["ExpressionAttributeValues"][":place"])))
+
+    pipeline.process_final(state)
+
+    assert moved == [("c", 1), ("a", 3)]
