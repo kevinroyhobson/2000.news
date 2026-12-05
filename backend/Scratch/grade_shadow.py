@@ -4,18 +4,22 @@ Blind A/B grading of the shadow ranker against the tournament.
 
 Takes each judge's top 24 from the same headlines: the days /today ranks
 from, limited to headlines both the tournament and the shadow have judged.
-Grading waits while the tournament is mid-run, because its ranks are stale
-until its cross-day pass finishes. The shadow's order is
-ShadowRank, the tournament's is CrossDayRank (the judge's own order, before
+Grading waits while either ranker is mid-run: the tournament's ranks are
+stale until its cross-day pass finishes, and the shadow's top places are
+stale until its final round does. The shadow's order is ShadowRank, the
+tournament's is CrossDayRank (the judge's own order, before
 curation grades reorder /today). Headlines both picked are set aside, and
 the rest pair up in order: the shadow's best pick the tournament left out
 against the tournament's best pick the shadow left out, and so on down. You
 pick the funnier of each pair without knowing which side is which, and the
 tally says whose taste matches yours.
 
-Picks append to grades_shadow.jsonl. Each headline is graded once, so the
-tally counts distinct headlines; re-run any time to grade new disagreements
-as the lists move.
+Picks append to grades_shadow.jsonl, tagged with the shadow ranker version
+behind the lists (the META item shadow_rank_version, which names its judges).
+The tally counts the current version's grades, with earlier versions listed
+under it, so a change to the ranker starts a fresh read. Within a version
+each headline is graded once, so the tally counts distinct headlines; re-run
+any time to grade new disagreements as the lists move.
 
 After grading it prints both lists, marking shared picks and your curation
 grades.
@@ -44,6 +48,9 @@ TOURNAMENT_DAYS = 3
 # Longer than a headline normally waits for its update: a deferred headline
 # waits for the next scheduled fetch, up to nine hours overnight.
 UNJUDGED_WARNING_HOURS = 12
+# Grades from before the ranker recorded its version, when it was two Fable
+# passes and no final round.
+FIRST_VERSION = 'panel fable-5-2 x2; no final'
 GRADES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'grades_shadow.jsonl')
 
 BOLD = '\033[1m'
@@ -55,10 +62,20 @@ def headlines_table():
     return boto3.resource('dynamodb', region_name='us-east-2').Table('SubvertedHeadlines')
 
 
-def tournament_running() -> bool:
+def is_running(lock_name: str) -> bool:
     lock = headlines_table().get_item(
-        Key={'YearMonthDay': 'META', 'HeadlineId': 'tournament_lock'}).get('Item')
+        Key={'YearMonthDay': 'META', 'HeadlineId': lock_name}).get('Item')
     return lock is not None and int(lock['ExpiresAt']) >= time.time()
+
+
+def shadow_version() -> str:
+    item = headlines_table().get_item(
+        Key={'YearMonthDay': 'META', 'HeadlineId': 'shadow_rank_version'}).get('Item')
+    return item['Version'] if item else FIRST_VERSION
+
+
+def version_of(record: dict) -> str:
+    return record.get('shadow_version', FIRST_VERSION)
 
 
 def fetch_tournament_days() -> list:
@@ -109,9 +126,9 @@ def load_records() -> list:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def graded_headlines(records: list) -> set:
+def graded_headlines(records: list, version: str) -> set:
     return {(r[side]['year_month_day'], r[side]['headline_id'])
-            for r in records for side in ('shadow', 'live')}
+            for r in records if version_of(r) == version for side in ('shadow', 'live')}
 
 
 def to_record(h: dict, rank_field: str) -> dict:
@@ -124,7 +141,7 @@ def to_record(h: dict, rank_field: str) -> dict:
     }
 
 
-def grade(pairs: list) -> int:
+def grade(pairs: list, version: str) -> int:
     if not pairs:
         print("No new disagreements to grade.")
         return 0
@@ -150,6 +167,7 @@ def grade(pairs: list) -> int:
                 'shadow': to_record(shadow, 'ShadowRank'),
                 'live': to_record(live, 'CrossDayRank'),
                 'pick': sides[0][0] if choice == 'a' else sides[1][0],
+                'shadow_version': version,
             }
             f.write(json.dumps(record) + '\n')
             f.flush()
@@ -169,11 +187,23 @@ def _ask() -> str:
         print("(a/b/s/q only)")
 
 
-def print_tally():
-    records = load_records()
-    if not records:
-        print("No graded pairs yet.")
-        return
+def print_tally(version: str):
+    by_version = {}
+    for r in load_records():
+        by_version.setdefault(version_of(r), []).append(r)
+    current = by_version.pop(version, [])
+    print(f"\n{DIM}Shadow ranker: {version}{RESET}")
+    if current:
+        print(f"{BOLD}{_tally_line(current)}{RESET}")
+        if len(current) < 40:
+            print(f"{DIM}{len(current)} pairs is thin; about 40 gives a usable read.{RESET}")
+    else:
+        print("No graded pairs for this version yet.")
+    for earlier, records in by_version.items():
+        print(f"{DIM}Earlier, {earlier}: {_tally_line(records)}{RESET}")
+
+
+def _tally_line(records: list) -> str:
     n = len(records)
     wins = sum(r['pick'] == 'shadow' for r in records)
     p = wins / n
@@ -181,10 +211,8 @@ def print_tally():
     p_value = 2 * (1 - 0.5 * (1 + math.erf(abs(z) / math.sqrt(2))))
     low, high = _wilson_interval(wins, n)
     verdict = 'SIGNIFICANT' if p_value < 0.05 else 'n.s.'
-    print(f"\n{BOLD}Shadow won {wins}/{n} = {p * 100:.0f}%{RESET} "
-          f"(95% CI {low * 100:.0f}-{high * 100:.0f}%), vs 50/50 p={p_value:.3g} {verdict}")
-    if n < 40:
-        print(f"{DIM}{n} pairs is thin; about 40 gives a usable read.{RESET}")
+    return (f"Shadow won {wins}/{n} = {p * 100:.0f}% "
+            f"(95% CI {low * 100:.0f}-{high * 100:.0f}%), vs 50/50 p={p_value:.3g} {verdict}")
 
 
 def _wilson_interval(wins: int, n: int, z: float = 1.96) -> tuple:
@@ -226,16 +254,19 @@ def main():
     ap.add_argument('--tally', action='store_true', help='show the running tally, no grading')
     args = ap.parse_args()
 
+    version = shadow_version()
     if args.tally:
-        print_tally()
+        print_tally(version)
         return
 
     # Checked before the read, because a run that starts after this check
-    # can't write CrossDayRank until its batches come back.
-    if not args.lists and tournament_running():
-        print(f"{BOLD}The tournament is mid-run{RESET}, so its ranks are stale until it finishes. "
-              "Grade once it's done; --lists shows where things stand now.")
-        return
+    # can't write its ranks until its batches come back.
+    for lock_name, ranker in [('tournament_lock', 'The tournament'),
+                              ('shadow_rank_lock', 'The shadow ranker')]:
+        if not args.lists and is_running(lock_name):
+            print(f"{BOLD}{ranker} is mid-run{RESET}, so its ranks are stale until it finishes. "
+                  "Grade once it's done; --lists shows where things stand now.")
+            return
 
     headlines = fetch_tournament_days()
     warn_about_unjudged_headlines(headlines)
@@ -249,8 +280,8 @@ def main():
     if args.lists:
         print_lists(shadow, live)
         return
-    grade(disagreement_pairs(shadow, live, graded_headlines(load_records())))
-    print_tally()
+    grade(disagreement_pairs(shadow, live, graded_headlines(load_records(), version)), version)
+    print_tally(version)
     print_lists(shadow, live)
 
 
