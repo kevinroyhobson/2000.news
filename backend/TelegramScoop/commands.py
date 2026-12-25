@@ -91,6 +91,12 @@ def shows_real_headline(url: str) -> bool:
     return parse_qs(urlsplit(url).query).get("real") == ["true"]
 
 
+def headline_key(permalink: str):
+    """What a permalink asks to see: its (YearMonthDay, HeadlineId, whether to
+    show the story's real headline)."""
+    return (*permalink_key(permalink), shows_real_headline(permalink))
+
+
 def alter_target(text: str):
     """The (permalink, instruction) an alter request's text holds. Either is
     empty when the request left it out."""

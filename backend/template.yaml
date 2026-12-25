@@ -566,6 +566,17 @@ Resources:
         - SSMParameterReadPolicy:
             ParameterName: 2000news/*
 
+  # Draws one Instagram post and returns the JPEG to its caller. `news combos`
+  # finds it by name.
+  InstagramRender:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: news-2000-InstagramRender
+      Handler: Instagram/render_function.handler
+      Runtime: python3.14
+      MemorySize: 1024
+      Timeout: 60
+
   # Rewrites a headline in place the way /alter asks, logging the old wording
   # in its Alterations, and rebuilds the judge's exemplar cache when the
   # headline is one of them. Timeout matches the rationale editor's, which
