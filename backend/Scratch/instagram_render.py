@@ -4,6 +4,7 @@ Render 2000.news headlines as Instagram images.
 
 Usage (from backend/ with venv active):
     python3 Scratch/instagram_render.py post https://www.2000.news/20261021/5c31ed2b
+    python3 Scratch/instagram_render.py combos <permalink> <permalink>
     python3 Scratch/instagram_render.py why
 
 `post` makes a 4:5 feed image of one headline, dressed up as a front page with
@@ -13,6 +14,10 @@ the paper name, layout and second story, or pin them with --paper,
 --real runs the story's real headline, styled like the fakes, as does a
 permalink copied in debug mode (one ending ?real=true).
 Instagram/render.py draws it, the same renderer as Telegram's /render.
+
+`combos` makes all four feed images of a pair of headlines: each one leading
+with the other as the second story, with the photo on the left and on the
+right, every image under its own random paper name.
 
 `why` makes a 9:16 story image of the README, dressed up as GitHub's README
 view, for the "why?" highlight. It needs Playwright (pip install playwright),
@@ -28,10 +33,9 @@ import re
 import subprocess
 import sys
 from datetime import datetime
+from itertools import permutations, product
 from pathlib import Path
 from string import Template
-
-from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from Instagram import render as instagram  # noqa: E402
@@ -51,6 +55,24 @@ def parse_headline_url(url):
     if not match:
         sys.exit(f"Not a headline permalink: {url}")
     return match.group(1), match.group(2)
+
+
+def headline_key(url):
+    return (*parse_headline_url(url), shows_real_headline(url))
+
+
+def render_combos(args):
+    orders = permutations([headline_key(args.url), headline_key(args.other_url)])
+    return [render_combo(lead, second, image_side, args.out_dir)
+            for (lead, second), image_side in product(orders, ['left', 'right'])]
+
+
+def render_combo(lead, second, image_side, out_dir):
+    paper = instagram.fetch_post_paper(lead, second)
+    out_path = out_dir / f'{lead[1]}-over-{second[1]}-photo-{image_side}.jpg'
+    out_path.write_bytes(instagram.render_post(paper, image_side))
+    print(f"{paper['PaperName']}: {instagram.story_title(paper['Stories'][0])}")
+    return out_path
 
 
 def render_post(args):
@@ -94,6 +116,9 @@ def render_why_html():
 
 
 def render_why(args):
+    # Only this command needs Playwright, so the others run without it installed.
+    from playwright.sync_api import sync_playwright
+
     out_path = args.out_dir / 'why.jpg'
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome')
@@ -117,12 +142,21 @@ def main():
                              help='headline permalink to run as the second story (default: random from that day)')
     post_parser.add_argument('--paper', metavar='NAME', help='paper name (default: random)')
     post_parser.add_argument('--image-side', choices=['left', 'right'], help='column for the photo (default: random)')
+    combos_parser = subcommands.add_parser('combos', parents=[common],
+                                           help='all four 4:5 feed images of a pair of headlines')
+    combos_parser.add_argument('url', help='headline permalink')
+    combos_parser.add_argument('other_url', help='headline permalink to pair it with')
     subcommands.add_parser('why', parents=[common], help='9:16 story image of the README')
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = render_post(args) if args.command == 'post' else render_why(args)
-    print(out_path)
+    if args.command == 'combos':
+        out_paths = render_combos(args)
+    elif args.command == 'post':
+        out_paths = [render_post(args)]
+    else:
+        out_paths = [render_why(args)]
+    print(*out_paths, sep='\n')
 
 
 if __name__ == '__main__':
