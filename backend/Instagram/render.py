@@ -1,8 +1,9 @@
 """Render a 2000.news headline as a 4:5 Instagram feed post: a front page with
 a paper name, the headline and its photo, and a second story from the same day.
 
-Shared by `news insta` (Scratch/instagram_render.py) and the Telegram /render
-worker (TelegramRender/render.py), so both make the same image. Each render
+Shared by `news insta` (Scratch/instagram_render.py), the Telegram /render
+worker (TelegramRender/render.py) and the Lambda behind `news combos`
+(render_function.py), so all make the same image. Each render
 rerolls the paper name (the API picks one per request), the photo column and
 the filler copy.
 

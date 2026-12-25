@@ -61,7 +61,7 @@ case "$cmd" in
     shadow)         run_python Scratch/grade_shadow.py "$@" ;;
     cache-test)     run_python Scratch/test_cache_hit.py "$@" ;;
     insta)          run_python Scratch/instagram_render.py post "$@" ;;
-    combos)         run_python Scratch/instagram_render.py combos "$@" ;;
+    combos)         run_python Scratch/instagram_combos.py "$@" ;;
     digest-candidates) run_python Scratch/digest_candidates.py "$@" ;;
     insta-why)      run_python Scratch/instagram_render.py why "$@" ;;
     telegram-webhook) run_python Scratch/telegram_webhook.py "$@" ;;

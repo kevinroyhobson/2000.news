@@ -1,32 +1,63 @@
+import base64
+import io
+import json
 import pathlib
 import sys
-from types import SimpleNamespace
+import types
+from unittest import mock
+
+import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from Scratch import instagram_render  # noqa: E402
+from Instagram import render_function  # noqa: E402
+
+with mock.patch.dict(sys.modules, {"boto3": types.ModuleType("boto3")}):
+    from Scratch import instagram_combos  # noqa: E402
 
 FIRST = "https://www.2000.news/20261224/aaaaaaaa"
 SECOND = "https://www.2000.news/20261223/bbbbbbbb?real=true"
 
 
-def test_combos_cover_both_orders_and_both_photo_sides(monkeypatch, tmp_path):
-    rendered = []
+class FakeLambda:
+    def __init__(self, result, error=None):
+        self.response = {"Payload": io.BytesIO(json.dumps(result).encode())}
+        if error:
+            self.response["FunctionError"] = error
 
-    def fake_paper(lead, second):
-        return {"PaperName": "The Test Gazette", "keys": (lead, second),
-                "Stories": [{"Headline": lead[1], "ShowOriginal": False}]}
+    def invoke(self, **kwargs):
+        return self.response
 
-    def fake_render(paper, image_side):
-        rendered.append((*paper["keys"], image_side))
+
+def test_combos_cover_both_orders_and_both_photo_sides():
+    combos = instagram_combos.combos([FIRST, SECOND])
+    assert [(c["lead"], c["second"], c["image_side"]) for c in combos] == [
+        (FIRST, SECOND, "left"), (FIRST, SECOND, "right"),
+        (SECOND, FIRST, "left"), (SECOND, FIRST, "right")]
+    assert len({instagram_combos.file_name(c) for c in combos}) == 4
+
+
+def test_a_failed_render_raises():
+    client = FakeLambda({"errorMessage": "No headline"}, error="Unhandled")
+    with pytest.raises(RuntimeError, match="No headline"):
+        instagram_combos.render(client, instagram_combos.combos([FIRST, SECOND])[0])
+
+
+def test_the_function_renders_what_the_combo_asks_for(monkeypatch):
+    asked = {}
+
+    def fetch_post_paper(lead, second):
+        asked.update(lead=lead, second=second)
+        return {"PaperName": "The Test Gazette"}
+
+    def render_post(paper, image_side):
+        asked["image_side"] = image_side
         return b"jpeg"
 
-    monkeypatch.setattr(instagram_render.instagram, "fetch_post_paper", fake_paper)
-    monkeypatch.setattr(instagram_render.instagram, "render_post", fake_render)
+    monkeypatch.setattr(render_function.render, "fetch_post_paper", fetch_post_paper)
+    monkeypatch.setattr(render_function.render, "render_post", render_post)
 
-    paths = instagram_render.render_combos(SimpleNamespace(url=FIRST, other_url=SECOND, out_dir=tmp_path))
+    result = render_function.handler({"lead": FIRST, "second": SECOND, "image_side": "right"}, None)
 
-    first, second = ("20261224", "aaaaaaaa", False), ("20261223", "bbbbbbbb", True)
-    assert rendered == [(first, second, "left"), (first, second, "right"),
-                        (second, first, "left"), (second, first, "right")]
-    assert len(set(paths)) == 4
-    assert all(path.read_bytes() == b"jpeg" for path in paths)
+    assert asked == {"lead": ("20261224", "aaaaaaaa", False), "second": ("20261223", "bbbbbbbb", True),
+                     "image_side": "right"}
+    assert result == {"PaperName": "The Test Gazette", "Jpeg": base64.b64encode(b"jpeg").decode()}
