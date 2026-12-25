@@ -24,7 +24,7 @@ from pathlib import Path
 import boto3
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from TelegramScoop.commands import permalink_key  # noqa: E402
+from TelegramScoop.commands import headline_key, permalink_key  # noqa: E402
 
 RENDER_FUNCTION = 'news-2000-InstagramRender'
 OUT_DIR = Path(__file__).resolve().parents[2] / 'instagram'
@@ -42,9 +42,12 @@ def combos(pair):
 
 
 def file_name(combo):
-    _, lead_id = permalink_key(combo['lead'])
-    _, second_id = permalink_key(combo['second'])
-    return f"{lead_id}-over-{second_id}-photo-{combo['image_side']}.jpg"
+    return f"{headline_name(combo['lead'])}-over-{headline_name(combo['second'])}-photo-{combo['image_side']}.jpg"
+
+
+def headline_name(url):
+    _, headline_id, is_real = headline_key(url)
+    return f'{headline_id}-real' if is_real else headline_id
 
 
 def render(client, combo):

@@ -36,6 +36,11 @@ def test_combos_cover_both_orders_and_both_photo_sides():
     assert len({instagram_combos.file_name(c) for c in combos}) == 4
 
 
+def test_a_headline_and_its_real_version_get_separate_files():
+    combos = instagram_combos.combos([FIRST, f"{FIRST}?real=true"])
+    assert len({instagram_combos.file_name(c) for c in combos}) == 4
+
+
 def test_a_failed_render_raises():
     client = FakeLambda({"errorMessage": "No headline"}, error="Unhandled")
     with pytest.raises(RuntimeError, match="No headline"):
